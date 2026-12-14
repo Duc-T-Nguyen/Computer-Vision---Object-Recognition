@@ -501,17 +501,22 @@ class DepthwiseTemporalBlock(nn.Module):
 
 class HOIHead(nn.Module):
     """
-    Lightweight Multi-Scale Depthwise 1D-TCN with Temporal Attention Pooling.
-    Input:  (B, T, FEAT_DIM) sequence of invariant frame features.
-    Output: (B, NUM_HOI) logits.
-    ~28K parameters (vs ~340K in the old 2-token single-frame Transformer).
+    Lightweight Multi-Scale Depthwise 1D-TCN with Temporal Attention Pooling
+    and Multiple Instance Learning (MIL) bag pooling support.
+
+    Inputs:
+      - (B, T, FEAT_DIM): single window per sample (live inference or standard training)
+      - (B, K, T, FEAT_DIM): MIL bag of K sub-windows per clip (handles noisy
+        3-second clip labels by attention/max pooling over sub-windows)
+    Output:
+      - (B, NUM_HOI) logits
     """
     def __init__(
         self,
         in_dim: int = FEAT_DIM,
         d_model: int = D_MODEL,
         num_classes: int = NUM_HOI,
-        dropout: float = 0.30,
+        dropout: float = 0.35,
     ):
         super().__init__()
         self.in_dim = in_dim
@@ -521,15 +526,17 @@ class HOIHead(nn.Module):
             nn.Linear(in_dim, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
-            nn.Dropout(dropout * 0.8),
+            nn.Dropout(dropout * 0.85),
         )
         self.tcn = nn.Sequential(
             DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=1, dropout=dropout),
             DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=2, dropout=dropout),
             DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=4, dropout=dropout),
         )
-        # Temporal attention pooling focuses on peak action frames inside noisy clips
+        # Temporal attention pooling focuses on peak action frames inside a window
         self.attn_pool = nn.Linear(d_model, 1)
+        # MIL sub-window attention pooling focuses on active sub-windows inside a 3s clip
+        self.bag_attn = nn.Linear(d_model * 2, 1)
         self.classifier = nn.Sequential(
             nn.Linear(d_model * 2, d_model),
             nn.GELU(),
@@ -537,17 +544,29 @@ class HOIHead(nn.Module):
             nn.Linear(d_model, num_classes),
         )
 
+    def _encode_window(self, seq_feat: torch.Tensor) -> torch.Tensor:
+        h = self.in_proj(seq_feat)                        # (B, T, C)
+        h = self.tcn(h.transpose(1, 2)).transpose(1, 2)   # (B, T, C)
+        attn_w = F.softmax(self.attn_pool(h), dim=1)      # (B, T, 1)
+        pooled_attn = (h * attn_w).sum(dim=1)             # (B, C)
+        pooled_max = h.max(dim=1).values                  # (B, C)
+        return torch.cat([pooled_attn, pooled_max], dim=1)  # (B, 2C)
+
     def forward(self, seq_feat: torch.Tensor) -> torch.Tensor:
+        if seq_feat.dim() == 4:
+            # MIL bag input: (B, K, T, F)
+            B, K, T, F_dim = seq_feat.shape
+            emb = self._encode_window(seq_feat.reshape(B * K, T, F_dim))  # (B*K, 2C)
+            emb = emb.reshape(B, K, -1)                                   # (B, K, 2C)
+            bag_w = F.softmax(self.bag_attn(emb), dim=1)                  # (B, K, 1)
+            bag_attn = (emb * bag_w).sum(dim=1)                           # (B, 2C)
+            bag_max = emb.max(dim=1).values                               # (B, 2C)
+            fused = 0.5 * (bag_attn + bag_max)
+            return self.classifier(fused)
+
         if seq_feat.dim() == 2:
             seq_feat = seq_feat.unsqueeze(1)  # (B, 1, F) fallback
-        h = self.in_proj(seq_feat)            # (B, T, C)
-        h_t = self.tcn(h.transpose(1, 2))     # (B, C, T)
-        h = h_t.transpose(1, 2)               # (B, T, C)
-
-        attn_w = F.softmax(self.attn_pool(h), dim=1)     # (B, T, 1)
-        pooled_attn = (h * attn_w).sum(dim=1)            # (B, C)
-        pooled_max = h.max(dim=1).values                 # (B, C)
-        fused = torch.cat([pooled_attn, pooled_max], dim=1)  # (B, 2C)
+        fused = self._encode_window(seq_feat)
         return self.classifier(fused)
 
 
@@ -819,13 +838,23 @@ def _extract_or_load_clips(
 
         if cache_path.exists() and not force_reextract:
             arr = np.load(cache_path)
+            pboxes_c = arr["pboxes"].astype(np.float32)
+            kps_c = arr["kps"].astype(np.float32)
+            obj_bboxes_c = arr["obj_bboxes"].astype(np.float32)
+            obj_valid_c = arr["obj_valid"].astype(np.float32)
+            feats_c = (
+                arr["feats"].astype(np.float32)
+                if "feats" in arr.files
+                else encode_sequence_invariant(pboxes_c, kps_c, obj_bboxes_c, obj_valid_c)
+            )
             loaded.append({
                 "clip_key": clip_key,
                 "label": int(lbl_idx),
-                "pboxes": arr["pboxes"].astype(np.float32),
-                "kps": arr["kps"].astype(np.float32),
-                "obj_bboxes": arr["obj_bboxes"].astype(np.float32),
-                "obj_valid": arr["obj_valid"].astype(np.float32),
+                "pboxes": pboxes_c,
+                "kps": kps_c,
+                "obj_bboxes": obj_bboxes_c,
+                "obj_valid": obj_valid_c,
+                "feats": feats_c,
                 "W": int(arr["W"]),
                 "H": int(arr["H"]),
                 "motion": arr["motion"].astype(np.float32),
@@ -888,6 +917,7 @@ def _extract_or_load_clips(
             kps=kps_arr,
             obj_bboxes=obj_bboxes,
             obj_valid=obj_valid,
+            feats=seq_feats.astype(np.float32),
             W=np.int32(W_ref),
             H=np.int32(H_ref),
             motion=motion.astype(np.float32),
@@ -899,6 +929,7 @@ def _extract_or_load_clips(
             "kps": kps_arr,
             "obj_bboxes": obj_bboxes,
             "obj_valid": obj_valid,
+            "feats": seq_feats.astype(np.float32),
             "W": W_ref,
             "H": H_ref,
             "motion": motion.astype(np.float32),
@@ -976,17 +1007,39 @@ def _augment_raw_window(
     kps[:, :, :2] += kp_noise * vis
     obj_bboxes += np.random.normal(0.0, 2.0, size=obj_bboxes.shape).astype(np.float32)
 
-    # 4) Detection dropout (simulate motion blur / momentary YOLO misses)
+    # 4) Detection dropout (1–4 frames) to simulate motion blur / momentary YOLO misses
     if random.random() < 0.25 and T >= 4:
         drop_len = random.randint(1, min(4, T // 3))
         start = random.randint(0, T - drop_len)
         obj_valid[start:start + drop_len] = 0.0
-    if random.random() < 0.15:
+    if random.random() < 0.20 and T >= 4:
         wr = random.choice([9, 10])
-        t_drop = random.randint(0, T - 1)
-        kps[t_drop, wr, 2] = 0.0
+        drop_len = random.randint(1, min(4, T // 3))
+        start = random.randint(0, T - drop_len)
+        kps[start:start + drop_len, wr, 2] = 0.0
 
     return pboxes, kps, obj_bboxes, obj_valid
+
+
+def _active_motion_bounds(motion: np.ndarray, min_span: int) -> Tuple[int, int]:
+    """
+    Trim idle start/end frames of a 3s dynamic clip around its peak motion region.
+    Returns inclusive-exclusive [lo, hi) frame bounds guaranteed to be >= min_span.
+    """
+    n = len(motion)
+    if n <= min_span or float(motion.max()) <= 1e-4:
+        return 0, n
+    win = min(min_span, n)
+    energy = np.convolve(motion, np.ones(win, dtype=np.float32) / win, mode="valid")
+    peak_start = int(np.argmax(energy))
+    peak_center = peak_start + win // 2
+    half_keep = max(min_span, int(round(win * 1.4)))
+    lo = max(0, peak_center - half_keep)
+    hi = min(n, peak_center + half_keep)
+    if hi - lo < min_span:
+        lo = max(0, min(lo, n - min_span))
+        hi = min(n, lo + min_span)
+    return lo, hi
 
 
 def _sample_window_indices(
@@ -1000,51 +1053,57 @@ def _sample_window_indices(
 ) -> np.ndarray:
     """
     Select `seq_len` frame indices from a clip:
+      - Trims idle start/end frames for dynamic classes (`throwing`, `catching`)
+        around peak wrist/object motion.
       - During training: random speed perturbation (0.75x–1.25x) and motion-biased
-        centering for dynamic classes (`throwing`, `catching`) so idle start/end
-        frames don't drown out the actual action.
+        random start offsets.
       - During validation: deterministic evenly-spaced / peak-centered windows.
     """
     if n_frames <= 1:
         return np.zeros(seq_len, dtype=np.int64)
 
+    lo, hi = (
+        _active_motion_bounds(motion, seq_len)
+        if label in DYNAMIC_CLASSES
+        else (0, n_frames)
+    )
+    sub_n = hi - lo
+    sub_motion = motion[lo:hi]
+
     if train:
         speed = random.uniform(0.75, 1.25)
         span = max(2, int(round(seq_len * speed)))
-        span = min(span, n_frames)
+        span = min(span, sub_n)
 
-        if label in DYNAMIC_CLASSES and n_frames > span and float(motion.max()) > 1e-4:
-            # Smooth motion energy over `span` frames to find active action region
+        if label in DYNAMIC_CLASSES and sub_n > span and float(sub_motion.max()) > 1e-4:
             kernel = np.ones(span, dtype=np.float32) / span
-            energy = np.convolve(motion, kernel, mode="valid")
-            # Sample proportional to energy^2 (biased toward active throw/catch window)
+            energy = np.convolve(sub_motion, kernel, mode="valid")
             probs = (energy + 1e-4) ** 2
             probs /= probs.sum()
-            start = int(np.random.choice(len(probs), p=probs))
+            start = lo + int(np.random.choice(len(probs), p=probs))
         else:
-            start = random.randint(0, max(0, n_frames - span))
+            start = lo + random.randint(0, max(0, sub_n - span))
 
         idxs = np.linspace(start, min(n_frames - 1, start + span - 1), seq_len)
         return np.round(idxs).astype(np.int64)
 
     # Deterministic validation sampling
-    span = min(seq_len, n_frames)
-    if label in DYNAMIC_CLASSES and n_frames > span and float(motion.max()) > 1e-4:
+    span = min(seq_len, sub_n)
+    if label in DYNAMIC_CLASSES and sub_n > span and float(sub_motion.max()) > 1e-4:
         kernel = np.ones(span, dtype=np.float32) / span
-        energy = np.convolve(motion, kernel, mode="valid")
-        peak_start = int(np.argmax(energy))
+        energy = np.convolve(sub_motion, kernel, mode="valid")
+        peak_start = lo + int(np.argmax(energy))
         if windows_per_clip == 1:
             start = peak_start
         else:
-            # Peak window + slight offsets around peak
             offset = (window_idx - windows_per_clip // 2) * max(1, span // 3)
-            start = int(np.clip(peak_start + offset, 0, n_frames - span))
+            start = int(np.clip(peak_start + offset, lo, hi - span))
     else:
-        max_start = max(0, n_frames - span)
+        max_start = max(0, sub_n - span)
         if windows_per_clip <= 1:
-            start = max_start // 2
+            start = lo + max_start // 2
         else:
-            start = int(round(window_idx * max_start / (windows_per_clip - 1)))
+            start = lo + int(round(window_idx * max_start / (windows_per_clip - 1)))
 
     idxs = np.linspace(start, min(n_frames - 1, start + span - 1), seq_len)
     return np.round(idxs).astype(np.int64)
@@ -1057,17 +1116,21 @@ class HOIDataset(torch.utils.data.Dataset):
     """
     Clip-level temporal sequence dataset:
       - Uses BOTH yolov8n-pose.pt and yolov8n.pt (cached in data/.hoi_cache/).
-      - Stratified clip-level split (`split="train" | "val" | "all"`).
-      - Returns `(seq_feat [T, FEAT_DIM], label)` with real velocities and
-        zero synthetic label leakage.
+      - Stratified clip-level split (`split="train" | "val" | "all"`), with optional
+        `k_folds` / `fold_idx` for GroupKFold cross-validation.
+      - Supports single-window mode (`bag_size=1`, shape `[T, FEAT_DIM]`) or
+        Multiple Instance Learning mode (`bag_size>1`, shape `[K, T, FEAT_DIM]`).
     """
     def __init__(
         self,
         data_root:        str = "data",
         split:            str = "train",
         val_ratio:        float = 0.20,
+        k_folds:          Optional[int] = None,
+        fold_idx:         int = 0,
         seq_len:          int = SEQ_LEN,
         windows_per_clip: int = 6,
+        bag_size:         int = 3,
         seed:             int = 42,
         yolo_path:        str = "yolov8n-pose.pt",
         yolo_det_path:    str = "yolov8n.pt",
@@ -1077,8 +1140,9 @@ class HOIDataset(torch.utils.data.Dataset):
     ):
         self.split = split
         self.seq_len = seq_len
+        self.bag_size = max(1, int(bag_size))
         self.train_mode = (split == "train")
-        self.windows_per_clip = windows_per_clip if self.train_mode else max(1, min(3, windows_per_clip))
+        self.windows_per_clip = windows_per_clip if self.train_mode else 1
 
         all_clips = _extract_or_load_clips(
             data_root=data_root,
@@ -1100,6 +1164,13 @@ class HOIDataset(torch.utils.data.Dataset):
             rng.shuffle(cls_clips)
             if split == "all" or len(cls_clips) <= 1:
                 selected.extend(cls_clips)
+            elif k_folds is not None and k_folds > 1:
+                # Stratified GroupKFold by clip
+                fold_val = [c for i, c in enumerate(cls_clips) if i % k_folds == (fold_idx % k_folds)]
+                fold_tr = [c for i, c in enumerate(cls_clips) if i % k_folds != (fold_idx % k_folds)]
+                if not fold_val:
+                    fold_val, fold_tr = cls_clips[:1], cls_clips[1:]
+                selected.extend(fold_val if split == "val" else fold_tr)
             else:
                 n_val = max(1, int(round(len(cls_clips) * val_ratio)))
                 if split == "val":
@@ -1113,8 +1184,8 @@ class HOIDataset(torch.utils.data.Dataset):
             for i in range(NUM_HOI)
         )
         print(
-            f"[Dataset:{split}] {len(self.clips)} clips × {self.windows_per_clip} windows = "
-            f"{len(self)} samples  ({counts})"
+            f"[Dataset:{split}] {len(self.clips)} clips × {self.windows_per_clip} samples "
+            f"(bag_size={self.bag_size}) = {len(self)} items  ({counts})"
         )
 
     def class_counts(self) -> np.ndarray:
@@ -1126,37 +1197,49 @@ class HOIDataset(torch.utils.data.Dataset):
     def __len__(self) -> int:
         return len(self.clips) * self.windows_per_clip
 
-    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        clip = self.clips[idx // self.windows_per_clip]
-        win_idx = idx % self.windows_per_clip
-        label = clip["label"]
-
+    def _build_one_window(self, clip: dict, win_idx: int, total_wins: int) -> np.ndarray:
         idxs = _sample_window_indices(
             n_frames=len(clip["pboxes"]),
             seq_len=self.seq_len,
             motion=clip["motion"],
-            label=label,
+            label=clip["label"],
             train=self.train_mode,
             window_idx=win_idx,
-            windows_per_clip=self.windows_per_clip,
+            windows_per_clip=total_wins,
         )
+        if not self.train_mode and "feats" in clip:
+            # Fast path: use precomputed cached (N_frames, FEAT_DIM) on validation
+            return clip["feats"][idxs].copy()
 
         pboxes = clip["pboxes"][idxs]
         kps = clip["kps"][idxs]
         obj_bboxes = clip["obj_bboxes"][idxs]
         obj_valid = clip["obj_valid"][idxs]
-
         if self.train_mode:
             pboxes, kps, obj_bboxes, obj_valid = _augment_raw_window(
                 pboxes, kps, obj_bboxes, obj_valid, clip["W"], clip["H"]
             )
+        return encode_sequence_invariant(pboxes, kps, obj_bboxes, obj_valid)
 
-        seq_feat = encode_sequence_invariant(pboxes, kps, obj_bboxes, obj_valid)
-        return torch.from_numpy(seq_feat), torch.tensor(label, dtype=torch.long)
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        clip = self.clips[idx // self.windows_per_clip]
+        win_idx = idx % self.windows_per_clip
+        label = clip["label"]
+
+        if self.bag_size <= 1:
+            seq_feat = self._build_one_window(clip, win_idx, self.windows_per_clip)
+            return torch.from_numpy(seq_feat), torch.tensor(label, dtype=torch.long)
+
+        # MIL bag: K sub-windows per clip -> (K, T, FEAT_DIM)
+        bag = np.stack(
+            [self._build_one_window(clip, k, self.bag_size) for k in range(self.bag_size)],
+            axis=0,
+        )
+        return torch.from_numpy(bag), torch.tensor(label, dtype=torch.long)
 
 
 class HOILoss(nn.Module):
-    def __init__(self, class_weights: Optional[torch.Tensor] = None, label_smoothing: float = 0.05):
+    def __init__(self, class_weights: Optional[torch.Tensor] = None, label_smoothing: float = 0.08):
         super().__init__()
         self.ce = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
 
@@ -1183,12 +1266,13 @@ class HOITrainer:
     """Trainer for `OnePassHOINet` / `HOIHead` with clip-level validation & early stopping."""
     def __init__(
         self,
-        model:          nn.Module,
-        lr:             float = 1e-3,
-        weight_decay:   float = 1e-2,
-        device:         str = "cpu",
-        checkpoint_dir: str = "checkpoints",
-        class_weights:  Optional[torch.Tensor] = None,
+        model:           nn.Module,
+        lr:              float = 1e-3,
+        weight_decay:    float = 1e-2,
+        label_smoothing: float = 0.08,
+        device:          str = "cpu",
+        checkpoint_dir:  str = "checkpoints",
+        class_weights:   Optional[torch.Tensor] = None,
     ):
         self.model = model.to(device)
         self.device = device
@@ -1196,7 +1280,7 @@ class HOITrainer:
         os.makedirs(checkpoint_dir, exist_ok=True)
 
         cw = class_weights.to(device) if class_weights is not None else None
-        self.criterion = HOILoss(class_weights=cw, label_smoothing=0.05).to(device)
+        self.criterion = HOILoss(class_weights=cw, label_smoothing=label_smoothing).to(device)
         head_params = model.head.parameters() if hasattr(model, "head") else model.parameters()
         self.optimizer = torch.optim.AdamW(head_params, lr=lr, weight_decay=weight_decay)
 

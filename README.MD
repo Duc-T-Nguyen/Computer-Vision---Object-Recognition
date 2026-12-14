@@ -2,7 +2,7 @@
 
 Real-time Human-Object Interaction (HOI) detection for four interaction classes: `throwing`, `catching`, `holding`, and `no_interaction`.
 
-The model (`OnePassHOINet`) combines frozen YOLOv8 pose + object perception (`yolov8n-pose.pt` + `yolov8n.pt`) with a lightweight **27K-parameter multi-scale 1D-TCN temporal action head** (`HOIHead`) operating over a rolling 16-frame window of person-centered, torso-scale-invariant pose, object geometry, and real frame-to-frame kinematics.
+The model (`OnePassHOINet`) combines frozen YOLOv8 pose + object perception (`yolov8n-pose.pt` + `yolov8n.pt`) with a lightweight **27.5K-parameter multi-scale 1D-TCN temporal action head** (`HOIHead`) supporting **Multiple Instance Learning (MIL)** bag pooling during training and rolling 16-frame inference over person-centered, torso-scale-invariant pose, object geometry, and real frame-to-frame kinematics.
 
 ---
 
@@ -88,10 +88,10 @@ python3 hoi_pipeline.py --train --data data/ --epochs 40 --batch-size 16
 ```
 
 ### What happens during training
-1. **One-time trajectory caching:** Both `yolov8n-pose.pt` and `yolov8n.pt` extract per-frame keypoints and object bounding boxes for each clip and cache them in `data/.hoi_cache/`. Subsequent training runs skip extraction and run in seconds.
-2. **Clip-level train/val split:** Clips are split **80% train / 20% validation** stratified by class (frames from the same clip are never split across train and val).
-3. **Motion-aware sampling & augmentation:** Training windows use real frame-to-frame velocities, motion-biased sampling for `throwing`/`catching`, horizontal mirror flips (with left/right keypoint swaps), speed jitter, slight rotation/scale jitter, noise, and random object/wrist dropout.
-4. **Best checkpoint & early stopping:** Validation loss, accuracy, and **macro-F1** are logged every epoch. The checkpoint with the highest validation macro-F1 is saved to `checkpoints/hoi_head.pt` (override with `--checkpoint <path>`).
+1. **One-time trajectory & feature caching:** Both `yolov8n-pose.pt` and `yolov8n.pt` extract per-frame keypoints and object bounding boxes for each clip and save raw trajectories plus precomputed `(N_frames, 78)` invariant features into `data/.hoi_cache/*.npz`. Subsequent training runs skip YOLO extraction and run in seconds.
+2. **Clip-level train/val split (GroupKFold supported):** Clips are split **80% train / 20% validation** stratified by `clip_id` (frames from the same clip are never split across train and val). `HOIDataset` also supports `k_folds` / `fold_idx` for stratified clip-level cross-validation.
+3. **Active-motion trimming, MIL bag pooling & augmentations:** Idle start/end frames of 3-second `throwing`/`catching` clips are trimmed around peak wrist/object motion, and each training sample uses an MIL bag of `3` sub-windows (`(3, 16, 78)`) pooled with attention + max pooling. On-the-fly augmentations include horizontal mirror flips (with left/right keypoint swaps), `0.75×–1.25×` temporal speed jitter, `±10°` rotation / `0.9–1.1×` scale jitter, Gaussian noise, and contiguous `1–4` frame object/wrist dropout.
+4. **Regularization, best checkpoint & early stopping:** Uses `Dropout(0.35)`, `AdamW(weight_decay=1e-2)`, `label_smoothing=0.08`, and `CosineAnnealingLR`. Validation loss, accuracy, and **macro-F1** are logged every epoch, and the checkpoint with the highest validation macro-F1 is saved to `checkpoints/hoi_head.pt` (early stopping patience = `12`).
 
 ### Useful Training Flags
 - `--data <dir>` — Root data directory (default: `data/`).
@@ -142,6 +142,39 @@ python3 hoi_pipeline.py --checkpoint checkpoints/hoi_head.pt
 
    Or target a specific folder:
 
-- `test_hoi.py` uses `HOIDetector` from `hoi_model.py`.
-- `data_collector.py` writes metadata to `data/metadata.json`.
-- `frames_capture.py` stores captured frames under `testing_frames/frame_folder_vid_<N>/`.
+   ```bash
+   python3 test_hoi.py --folder testing_frames/frame_folder_vid_1 --checkpoint checkpoints/hoi_head.pt
+   ```
+
+   - Press **`SPACE`** to pause/resume and **`Q`** to quit.
+
+---
+
+## 4. Upgrading from Older Versions
+
+If you are updating from an earlier version of this repository (the single-frame 2-token Transformer / `CropCNN` / `hoi_epoch030.pt` codebase), follow these steps so everything stays in sync:
+
+1. **Install `ultralytics` if missing:** Earlier READMEs omitted `ultralytics`. Run:
+   ```bash
+   pip install torch ultralytics opencv-python numpy
+   ```
+2. **Retrain old checkpoints (breaking architecture change):**
+   - Old checkpoints (`checkpoints/hoi_head.pt` from the ~340K-param single-frame Transformer or `checkpoints/hoi_epoch030.pt`) are **not compatible** with the new 27.5K-param temporal 1D-TCN `HOIHead`.
+   - Your existing `data/<class>/clip_XXXX_frames/` recordings remain **100% compatible**—no need to re-record.
+   - Delete or back up the old checkpoint and retrain:
+     ```bash
+     rm -f checkpoints/hoi_head.pt checkpoints/hoi_epoch*.pt
+     python3 test_hoi.py --train --data data/ --epochs 40 --batch-size 16
+     ```
+3. **Rebuild the feature cache if you edited or added frames inside an existing clip folder:**
+   ```bash
+   rm -rf data/.hoi_cache/
+   ```
+   The next `--train` run will automatically regenerate `data/.hoi_cache/` using both `yolov8n-pose.pt` and `yolov8n.pt`.
+4. **Updated script & checkpoint conventions:**
+   - `hoi_pipeline.py` is now synced with `hoi_model.py` (`OnePassHOINet` / `HOITrainer`) and defaults to `checkpoints/hoi_head.pt` instead of `checkpoints/hoi_epoch030.pt`.
+   - Removed legacy components that caused overfitting or train/test mismatch: synthetic label-leaked velocity (`syn_vel`), unused `CropCNN` image cropping, hardcoded `_geometry_hoi_scores` blending, and `ThrowStateMachine` overrides.
+5. **Notes:**
+   - `test_hoi.py` uses `HOIDetector` (a wrapper around `OnePassHOINet`) from `hoi_model.py`.
+   - `data_collector.py` writes clip metadata to `data/metadata.json`.
+   - `frames_capture.py` stores captured frames under `testing_frames/frame_folder_vid_<N>/`.
