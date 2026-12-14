@@ -1,13 +1,33 @@
 """
 hoi_model.py
 ============
+Unified Human-Object Interaction (HOI) detection & temporal action model.
+
+Key architectural fixes:
+  1. Single unified `OnePassHOINet` interface (synced with both `hoi_pipeline.py`
+     and `test_hoi.py`) wrapping frozen YOLO perception + a lightweight temporal
+     action head (`HOIHead`).
+  2. Person-centered, torso-scale-invariant pose + object + real kinematic
+     features (no raw screen coordinates, no synthetic label-leaked velocity,
+     no unused `CropCNN` crops).
+  3. Lightweight multi-scale depthwise-separable 1D-TCN `HOIHead` (~30K params)
+     with Temporal Attention Pooling over a rolling T-frame window (`SEQ_LEN=16`),
+     replacing the ~340K-param single-frame 2-token Transformer and hardcoded
+     geometry/state-machine overrides.
+  4. Fixed `HOIDataset` that runs BOTH pose and object detection, caches raw
+     per-clip trajectories on disk, performs stratified clip-level train/val
+     splitting, uses motion-aware windowing for dynamic clips (`throwing`,
+     `catching`), and applies sequence-level geometric/temporal augmentations.
 """
 
+import hashlib
 import math
-import time
+import os
+import random
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -19,43 +39,49 @@ import torch.nn.functional as F
 # ══════════════════════════════════════════════════════════════
 # Constants
 # ══════════════════════════════════════════════════════════════
-NUM_KP      = 17
+NUM_KP = 17
 HOI_CLASSES = ["throwing", "catching", "holding", "no_interaction"]
-NUM_HOI     = len(HOI_CLASSES)
-HOI_IDX     = {c: i for i, c in enumerate(HOI_CLASSES)}
+NUM_HOI = len(HOI_CLASSES)
+HOI_IDX = {c: i for i, c in enumerate(HOI_CLASSES)}
+DYNAMIC_CLASSES = {HOI_IDX["throwing"], HOI_IDX["catching"]}
 
-PERSON_CLS    = 0
+PERSON_CLS = 0
 OBJECT_CLASSES = [
-    32,   
-    39,   
-    41,   
-    45,   
-    46,   
-    47,   
-    49,   
-    63,   
-    64,   
-    65, 
-    66,   
-    67,  
-    73,  
-    74,  
-    76,   
-    77,   
+    32,  # sports ball
+    39,  # bottle
+    41,  # cup
+    45,  # bowl
+    46,  # banana
+    47,  # apple
+    49,  # orange
+    63,  # laptop
+    64,  # mouse
+    65,  # remote
+    66,  # keyboard
+    67,  # cell phone
+    73,  # book
+    74,  # clock
+    76,  # scissors
+    77,  # teddy bear
 ]
-BALL_CLS      = 32
+BALL_CLS = 32
 
-PERSON_CONF   = 0.40
-OBJECT_CONF   = 0.18          
+PERSON_CONF = 0.40
+OBJECT_CONF = 0.18
+MIN_OBJ_PERSON_AREA_RATIO = 0.008
+MAX_OBJ_PERSON_AREA_RATIO = 0.55
+WRIST_SEARCH_RATIO = 0.90
+MIN_OBJECT_CONF_FINAL = 0.18
 
+SEQ_LEN = 16       # Rolling temporal window (frames, ~0.53s at 30 FPS)
+FEAT_DIM = 78      # 51 (pose) + 16 (spatial/object) + 11 (real kinematics)
+D_MODEL = 64       # Compact hidden dim to prevent overfitting on small datasets
 
-MIN_OBJ_PERSON_AREA_RATIO = 0.008   
-MAX_OBJ_PERSON_AREA_RATIO = 0.55    
-WRIST_SEARCH_RATIO = 0.90           
-MIN_OBJECT_CONF_FINAL = 0.18      
-
-CROP_SIZE   = 64
-D_MODEL     = 128
+# COCO-17 left/right keypoint swap pairs for horizontal flip augmentation
+KP_FLIP_PAIRS = [
+    (1, 2), (3, 4), (5, 6), (7, 8),
+    (9, 10), (11, 12), (13, 14), (15, 16),
+]
 
 COLORS = {
     "throwing":       (0,   0,   220),
@@ -68,72 +94,43 @@ COLORS = {
 }
 
 SKELETON_EDGES = [
-    (5,6),(5,7),(7,9),(6,8),(8,10),
-    (5,11),(6,12),(11,12),
-    (11,13),(13,15),(12,14),(14,16),
-    (0,5),(0,6),
+    (5, 6), (5, 7), (7, 9), (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16),
+    (0, 5), (0, 6),
 ]
 
 
 # ══════════════════════════════════════════════════════════════
-# HOI result container
+# Result container & lightweight temporal probability smoother
 # ══════════════════════════════════════════════════════════════
 @dataclass
 class HOIResult:
-    hoi_class:    str   = "no_interaction"
-    confidence:   float = 0.0
-    scores:       dict  = field(default_factory=dict)
-    person_bbox:  Optional[np.ndarray] = None
-    ball_bbox:    Optional[np.ndarray] = None
-    keypoints:    Optional[np.ndarray] = None
-    frame_idx:    int   = 0
+    hoi_class:   str   = "no_interaction"
+    confidence:  float = 0.0
+    scores:      dict  = field(default_factory=dict)
+    person_bbox: Optional[np.ndarray] = None
+    ball_bbox:   Optional[np.ndarray] = None
+    keypoints:   Optional[np.ndarray] = None
+    frame_idx:   int   = 0
 
     def __str__(self):
-        sc = " ".join(f"{c}:{v:.2f}" for c,v in self.scores.items())
+        sc = " ".join(f"{c}:{v:.2f}" for c, v in self.scores.items())
         return f"[{self.frame_idx:05d}] {self.hoi_class:<16} conf={self.confidence:.2f}  {sc}"
 
 
-class BBoxSmoother:
-    
-    RESET_FRAMES = 2
-
-    def __init__(self, alpha: float = 0.90):
-        self.alpha       = alpha
-        self._smoothed   = None
-        self._none_count = 0
-
-    def update(self, bbox: Optional[np.ndarray]) -> Optional[np.ndarray]:
-        if bbox is None:
-            self._none_count += 1
-            if self._none_count >= self.RESET_FRAMES:
-                self._smoothed = None
-            return self._smoothed
-
-        self._none_count = 0
-        if self._smoothed is None:
-            self._smoothed = bbox.copy()
-        else:
-            self._smoothed = (self.alpha * bbox + (1.0 - self.alpha) * self._smoothed)
-
-        return self._smoothed.copy()
-
-    def reset(self):
-        self._smoothed   = None
-        self._none_count = 0
-
-
-# ══════════════════════════════════════════════════════════════
-# Temporal smoother
-# ══════════════════════════════════════════════════════════════
 class TemporalSmoother:
-    def __init__(self, alpha: float = 0.45):
-        self.alpha    = alpha
+    """Light EMA smoother over predicted class probabilities."""
+    def __init__(self, alpha: float = 0.50):
+        self.alpha = alpha
         self.smoothed = {c: 1.0 / NUM_HOI for c in HOI_CLASSES}
 
     def update(self, scores: dict) -> dict:
         for c in HOI_CLASSES:
-            self.smoothed[c] = (self.alpha * scores.get(c, 0.0)
-                                + (1 - self.alpha) * self.smoothed[c])
+            self.smoothed[c] = (
+                self.alpha * scores.get(c, 0.0)
+                + (1.0 - self.alpha) * self.smoothed[c]
+            )
         t = sum(self.smoothed.values()) + 1e-9
         return {c: v / t for c, v in self.smoothed.items()}
 
@@ -142,264 +139,7 @@ class TemporalSmoother:
 
 
 # ══════════════════════════════════════════════════════════════
-# Wrist velocity tracker
-# ══════════════════════════════════════════════════════════════
-class WristVelocityTracker:
-    def __init__(self, history: int = 6):
-        self._hist   = []
-        self._maxlen = history
-
-    def update(self, kps: np.ndarray, W: int, H: int) -> np.ndarray:
-        best_wrist = None
-        best_c     = -1.0
-        for idx in (9, 10):
-            wx, wy, wc = float(kps[idx][0]), float(kps[idx][1]), float(kps[idx][2])
-            if wc > best_c:
-                best_c     = wc
-                best_wrist = (wx / (W + 1e-6), wy / (H + 1e-6))
-
-        if best_wrist is not None and best_c > 0.15:
-            self._hist.append((best_wrist[0], best_wrist[1], time.monotonic()))
-            if len(self._hist) > self._maxlen:
-                self._hist.pop(0)
-
-        return self._compute()
-
-    def _compute(self) -> np.ndarray:
-        if len(self._hist) < 2:
-            return np.zeros(2, dtype=np.float32)
-        x1, y1, t1 = self._hist[0]
-        x2, y2, t2 = self._hist[-1]
-        dt  = max(t2 - t1, 1e-3)
-        vx  = (x2 - x1) / dt
-        vy  = (y2 - y1) / dt
-        speed      = math.hypot(vx, vy)
-        speed_norm = min(1.0, speed / 2.0)
-        direction  = float(np.clip(-vy / (speed + 1e-6), -1.0, 1.0)) if speed > 0.05 else 0.0
-        return np.array([speed_norm, direction], dtype=np.float32)
-
-    def reset(self):
-        self._hist = []
-
-
-# ══════════════════════════════════════════════════════════════
-# Ballistic object tracker
-# ══════════════════════════════════════════════════════════════
-class BallisticTracker:
-    MAX_COASTING = 6
-
-    def __init__(self):
-        self._bbox:         Optional[np.ndarray] = None
-        self._vel:          np.ndarray = np.zeros(4, dtype=np.float32)
-        self._prev_bbox:    Optional[np.ndarray] = None
-        self._prev_t:       float = 0.0
-        self._coast_frames: int = 0
-        self._last_t:       float = 0.0
-
-    def update(self, bbox: Optional[np.ndarray]) -> Optional[np.ndarray]:
-        now = time.monotonic()
-        dt  = max(now - self._last_t, 1e-3) if self._last_t else 0.033
-        self._last_t = now
-
-        if bbox is not None:
-            if self._prev_bbox is not None and self._prev_t:
-                prev_dt   = max(now - self._prev_t, 1e-3)
-                self._vel = (bbox - self._prev_bbox) / prev_dt
-            self._prev_bbox    = self._bbox
-            self._prev_t       = now
-            self._bbox         = bbox.copy()
-            self._coast_frames = 0
-            return bbox
-
-        if self._bbox is None:
-            return None
-
-        self._coast_frames += 1
-        if self._coast_frames > self.MAX_COASTING:
-            self._bbox = None
-            self._vel  = np.zeros(4, dtype=np.float32)
-            return None
-
-        # Hold last known position — no gravity
-        return self._bbox.copy()
-
-    @property
-    def coasting(self) -> bool:
-        return self._coast_frames > 0
-
-    @property
-    def coast_confidence(self) -> float:
-        return max(0.0, 1.0 - self._coast_frames / self.MAX_COASTING)
-
-    def reset(self):
-        self.__init__()
-
-# ══════════════════════════════════════════════════════════════
-# Throw state machine
-# ══════════════════════════════════════════════════════════════
-from enum import Enum
-
-class ThrowState(Enum):
-    IDLE    = "idle"
-    WINDUP  = "windup"
-    RELEASE = "release"
-    FOLLOW  = "follow"
-
-class ThrowStateMachine:
-    SPEED_WINDUP      = 0.35
-    SPEED_DROP        = 0.12
-    RELEASE_DIST_JUMP = 0.22
-    FOLLOW_FRAMES     = 22
-    WINDUP_TIMEOUT    = 45
-
-    def __init__(self):
-        self.state         = ThrowState.IDLE
-        self._follow_count = 0
-        self._windup_count = 0
-        self._prev_wrist_obj_dist: Optional[float] = None
-
-    def update(self, vel_speed, vel_direction, wrist_obj_dist, hoi_head_scores):
-        prev_dist                 = self._prev_wrist_obj_dist
-        self._prev_wrist_obj_dist = wrist_obj_dist
-
-        if self.state == ThrowState.IDLE:
-            if vel_speed > self.SPEED_WINDUP and vel_direction > 0.1:
-                self.state         = ThrowState.WINDUP
-                self._windup_count = 0
-
-        elif self.state == ThrowState.WINDUP:
-            self._windup_count += 1
-            dist_jumped = (prev_dist is not None and wrist_obj_dist - prev_dist > self.RELEASE_DIST_JUMP and vel_speed > .40)
-
-            if dist_jumped:
-                self.state         = ThrowState.RELEASE
-                self._follow_count = 0
-            elif vel_speed < self.SPEED_DROP or self._windup_count > self.WINDUP_TIMEOUT:
-                self.state = ThrowState.IDLE
-
-        elif self.state == ThrowState.RELEASE:
-            self.state         = ThrowState.FOLLOW
-            self._follow_count = 0
-
-        elif self.state == ThrowState.FOLLOW:
-            self._follow_count += 1
-            if self._follow_count >= self.FOLLOW_FRAMES:
-                self.state = ThrowState.IDLE
-
-        scores = dict(hoi_head_scores)
-        if self.state in (ThrowState.RELEASE, ThrowState.FOLLOW):
-            t        = self._follow_count / max(self.FOLLOW_FRAMES, 1)
-            throw_sc = 1.0 - 0.4 * t
-            scores["throwing"]       = throw_sc
-            scores["no_interaction"] = 0.0
-            scores["holding"]        = max(0.0, scores.get("holding", 0) * 0.3)
-            scores["catching"]       = max(0.0, scores.get("catching", 0) * 0.5)
-            total  = sum(scores.values()) + 1e-9
-            scores = {c: v / total for c, v in scores.items()}
-        elif self.state == ThrowState.WINDUP:
-            scores["throwing"] = min(1.0, scores.get("throwing", 0) + 0.25)
-            total  = sum(scores.values()) + 1e-9
-            scores = {c: v / total for c, v in scores.items()}
-        return scores
-
-    def reset(self):
-        self.__init__()
-
-
-class AsymmetricSmoother:
-    def __init__(self, alpha_rise=0.55, alpha_fall=0.30, alpha_std=0.35):
-        self.alpha_rise = alpha_rise
-        self.alpha_fall = alpha_fall
-        self.alpha_std  = alpha_std
-        self.smoothed   = {c: 1.0 / NUM_HOI for c in HOI_CLASSES}
-
-    def update(self, scores: dict) -> dict:
-        for c in HOI_CLASSES:
-            new_s = scores.get(c, 0.0)
-            old_s = self.smoothed[c]
-            if c in ("throwing", "catching"):
-                alpha = self.alpha_rise if new_s > old_s else self.alpha_fall
-            else:
-                alpha = self.alpha_std
-            self.smoothed[c] = alpha * new_s + (1.0 - alpha) * old_s
-        total = sum(self.smoothed.values()) + 1e-9
-        return {c: v / total for c, v in self.smoothed.items()}
-
-    def reset(self):
-        self.smoothed = {c: 1.0 / NUM_HOI for c in HOI_CLASSES}
-
-# ══════════════════════════════════════════════════════════════
-# HOI Head
-# ══════════════════════════════════════════════════════════════
-
-class CropCNN(nn.Module):
-    def __init__(self, out_dim: int = 128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(3, 16, 3, stride=2, padding=1), nn.BatchNorm2d(16), nn.ReLU(True),
-            nn.Conv2d(16, 32, 3, stride=2, padding=1), nn.BatchNorm2d(32), nn.ReLU(True),
-            nn.Conv2d(32, 64, 3, stride=2, padding=1), nn.BatchNorm2d(64), nn.ReLU(True),
-            nn.Conv2d(64, 64, 3, stride=2, padding=1), nn.BatchNorm2d(64), nn.ReLU(True),
-            nn.AdaptiveAvgPool2d(1), nn.Flatten(),
-            nn.Linear(64, out_dim), nn.LayerNorm(out_dim),
-        )
-    def forward(self, x):
-        return self.net(x)
-
-
-class PoseMLP(nn.Module):
-    def __init__(self, out_dim: int = 128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(NUM_KP * 3, 128), nn.ReLU(True),
-            nn.Linear(128, out_dim), nn.LayerNorm(out_dim),
-        )
-    def forward(self, x):
-        return self.net(x)
-
-
-class SpatialMLP(nn.Module):
-    def __init__(self, out_dim: int = 64):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(21, 64), nn.ReLU(True),
-            nn.Linear(64, out_dim), nn.LayerNorm(out_dim),
-        )
-    def forward(self, x):
-        return self.net(x)
-
-
-class HOIHead(nn.Module):
-    def __init__(self, d_model: int = D_MODEL, n_heads: int = 4, n_layers: int = 2):
-        super().__init__()
-        self.pose_enc    = PoseMLP(out_dim=d_model)
-        self.spatial_enc = nn.Sequential(
-            SpatialMLP(out_dim=d_model // 2),
-            nn.Linear(d_model // 2, d_model),
-            nn.LayerNorm(d_model),
-        )
-        enc_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=n_heads,
-            dim_feedforward=d_model * 2,
-            dropout=0.2, batch_first=True, norm_first=True,
-        )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
-        self.classifier  = nn.Sequential(
-            nn.Linear(d_model * 2, d_model), nn.GELU(),
-            nn.Dropout(0.2), nn.Linear(d_model, NUM_HOI),
-        )
-
-    def forward(self, person_crop, ball_crop, pose_feat, spatial_feat):
-        t0     = self.pose_enc(pose_feat)
-        t1     = self.spatial_enc(spatial_feat)
-        tokens = torch.stack([t0, t1], dim=1)
-        tokens = self.transformer(tokens)
-        fused  = tokens.reshape(tokens.shape[0], -1)
-        return self.classifier(fused)
-
-
-# ══════════════════════════════════════════════════════════════
-# Helper: IoU between two bboxes [x1,y1,x2,y2]
+# Geometry & YOLO parsing helpers (shared between train & eval!)
 # ══════════════════════════════════════════════════════════════
 def _iou(a: np.ndarray, b: np.ndarray) -> float:
     ix1 = max(a[0], b[0]); iy1 = max(a[1], b[1])
@@ -407,810 +147,1262 @@ def _iou(a: np.ndarray, b: np.ndarray) -> float:
     if ix2 <= ix1 or iy2 <= iy1:
         return 0.0
     inter = (ix2 - ix1) * (iy2 - iy1)
-    ua    = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - inter
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
     return inter / (ua + 1e-6)
 
 
 def _clamp_bbox(bbox: np.ndarray, W: int, H: int) -> np.ndarray:
-    """Clamp bbox to frame boundaries."""
     return np.array([
-        max(0.0, bbox[0]), max(0.0, bbox[1]),
-        min(W,   bbox[2]), min(H,   bbox[3]),
+        max(0.0, float(bbox[0])), max(0.0, float(bbox[1])),
+        min(float(W), float(bbox[2])), min(float(H), float(bbox[3])),
     ], dtype=np.float32)
 
 
+def _box_dist(bbox: np.ndarray, cx: float, cy: float) -> float:
+    return math.hypot((bbox[0] + bbox[2]) / 2.0 - cx, (bbox[1] + bbox[3]) / 2.0 - cy)
+
+
+def parse_yolo_pair(pose_r, det_r, H: int, W: int) -> Tuple[List[dict], Optional[np.ndarray]]:
+    """
+    Parse person+keypoints from yolov8n-pose and objects from yolov8n.
+    Used identically during dataset extraction and live inference so train/test match.
+    """
+    persons = []
+    kp_data = pose_r.keypoints.data if pose_r.keypoints is not None else None
+    kp_cursor = 0
+    if pose_r.boxes is not None:
+        for box in pose_r.boxes:
+            cls = int(box.cls[0])
+            conf = float(box.conf[0])
+            bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
+            if cls == PERSON_CLS and conf >= PERSON_CONF:
+                kps = (
+                    kp_data[kp_cursor].cpu().numpy().astype(np.float32)
+                    if kp_data is not None and kp_cursor < len(kp_data)
+                    else np.zeros((NUM_KP, 3), dtype=np.float32)
+                )
+                persons.append({"bbox": _clamp_bbox(bbox, W, H), "kps": kps, "conf": conf})
+            kp_cursor += 1
+
+    # Keep highest-confidence / largest person first
+    persons.sort(key=lambda p: (p["bbox"][2] - p["bbox"][0]) * (p["bbox"][3] - p["bbox"][1]), reverse=True)
+
+    raw_objects = []
+    if det_r.boxes is not None:
+        for box in det_r.boxes:
+            cls = int(box.cls[0])
+            conf = float(box.conf[0])
+            bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
+            if cls != PERSON_CLS:
+                raw_objects.append({"bbox": _clamp_bbox(bbox, W, H), "conf": conf, "cls": cls})
+
+    if not raw_objects or not persons:
+        return persons, None
+
+    px1, py1, px2, py2 = persons[0]["bbox"]
+    person_area = max((px2 - px1) * (py2 - py1), 1.0)
+
+    def obj_area(o):
+        b = o["bbox"]
+        return max((b[2] - b[0]) * (b[3] - b[1]), 1.0)
+
+    objects = []
+    for o in raw_objects:
+        ratio = obj_area(o) / person_area
+        if MIN_OBJ_PERSON_AREA_RATIO <= ratio <= MAX_OBJ_PERSON_AREA_RATIO:
+            min_conf = 0.15 if ratio < 0.05 else MIN_OBJECT_CONF_FINAL
+            if o["conf"] >= min_conf:
+                objects.append(o)
+
+    if not objects:
+        objects = [
+            o for o in raw_objects
+            if obj_area(o) / person_area >= MIN_OBJ_PERSON_AREA_RATIO * 0.4
+            and o["conf"] >= 0.12
+        ]
+
+    if not objects:
+        return persons, None
+
+    # IoU dedup
+    objects.sort(key=lambda o: o["conf"], reverse=True)
+    kept = []
+    for o in objects:
+        if not any(_iou(o["bbox"], k["bbox"]) > 0.55 for k in kept):
+            kept.append(o)
+    objects = kept
+
+    # Prefer object nearest to visible wrists
+    kps = persons[0]["kps"]
+    person_w = max(px2 - px1, 1.0)
+    max_wrist_dist = person_w * WRIST_SEARCH_RATIO
+    wrists = [
+        (float(kps[i][0]), float(kps[i][1]))
+        for i in (9, 10) if float(kps[i][2]) > 0.10
+    ]
+
+    best_obj = None
+    if wrists:
+        def wdist(obj):
+            ocx = (obj["bbox"][0] + obj["bbox"][2]) / 2.0
+            ocy = (obj["bbox"][1] + obj["bbox"][3]) / 2.0
+            return min(math.hypot(ocx - wx, ocy - wy) for wx, wy in wrists)
+
+        nearby = [o for o in objects if wdist(o) < max_wrist_dist]
+        if nearby:
+            best_obj = min(nearby, key=wdist)["bbox"]
+
+    if best_obj is None:
+        pcx = (px1 + px2) / 2.0
+        pcy = (py1 + py2) / 2.0
+        interior = [
+            o for o in objects
+            if px1 < (o["bbox"][0] + o["bbox"][2]) / 2.0 < px2
+            and py1 < (o["bbox"][1] + o["bbox"][3]) / 2.0 < py2
+        ]
+        if interior:
+            best_obj = min(
+                interior,
+                key=lambda o: math.hypot(
+                    (o["bbox"][0] + o["bbox"][2]) / 2.0 - pcx,
+                    (o["bbox"][1] + o["bbox"][3]) / 2.0 - pcy,
+                ),
+            )["bbox"]
+
+    return persons, best_obj
+
+
 # ══════════════════════════════════════════════════════════════
-# Full HOI detector
+# Person-centered, scale-invariant sequence feature encoder
 # ══════════════════════════════════════════════════════════════
+def _torso_frame(pbox: np.ndarray, kps: np.ndarray) -> Tuple[float, float, float]:
+    """
+    Compute translation- & scale-invariant anchor (cx, cy, scale) from a person.
+    Anchor = midpoint of hips (11,12), falling back to shoulders (5,6), then pbox center.
+    Scale  = torso length (shoulder-mid to hip-mid), falling back to 0.4 * person_h.
+    """
+    px1, py1, px2, py2 = pbox
+    ph = max(float(py2 - py1), 1.0)
+    pw = max(float(px2 - px1), 1.0)
+
+    sh_vis = [kps[i, :2] for i in (5, 6) if kps[i, 2] > 0.20]
+    hp_vis = [kps[i, :2] for i in (11, 12) if kps[i, 2] > 0.20]
+
+    sh_mid = np.mean(sh_vis, axis=0) if sh_vis else None
+    hp_mid = np.mean(hp_vis, axis=0) if hp_vis else None
+
+    if hp_mid is not None:
+        cx, cy = float(hp_mid[0]), float(hp_mid[1])
+    elif sh_mid is not None:
+        cx, cy = float(sh_mid[0]), float(sh_mid[1])
+    else:
+        cx, cy = (px1 + px2) / 2.0, (py1 + py2) / 2.0
+
+    if sh_mid is not None and hp_mid is not None:
+        torso = float(np.linalg.norm(sh_mid - hp_mid))
+        scale = max(torso, 0.15 * ph, 10.0)
+    else:
+        scale = max(0.40 * ph, 0.50 * pw, 10.0)
+
+    return cx, cy, scale
+
+
+def encode_frame_invariant(
+    pbox: np.ndarray,
+    kps: np.ndarray,
+    obj_bbox: Optional[np.ndarray],
+    prev_state: Optional[dict] = None,
+) -> Tuple[np.ndarray, dict]:
+    """
+    Encode a single frame into a 78-dim person-centered, scale-invariant vector
+    with REAL frame-to-frame kinematics (zero absolute image coordinates, zero
+    synthetic velocity).
+    """
+    cx, cy, scale = _torso_frame(pbox, kps)
+
+    # 1) Person-centered, torso-scaled keypoints (17 * 3 = 51 dims)
+    pose = np.zeros((NUM_KP, 3), dtype=np.float32)
+    valid_kp = kps[:, 2] > 0.10
+    pose[valid_kp, 0] = np.clip((kps[valid_kp, 0] - cx) / scale, -4.0, 4.0)
+    pose[valid_kp, 1] = np.clip((kps[valid_kp, 1] - cy) / scale, -4.0, 4.0)
+    pose[valid_kp, 2] = np.clip(kps[valid_kp, 2], 0.0, 1.0)
+    pose_flat = pose.reshape(-1)  # 51
+
+    # 2) Object-person invariant geometry (16 dims)
+    obj_visible = 1.0 if obj_bbox is not None else 0.0
+    obj_rel_center = np.zeros(2, dtype=np.float32)
+    obj_rel_size = np.zeros(2, dtype=np.float32)
+    l_w2o = np.zeros(3, dtype=np.float32)
+    l_in_obj = 0.0
+    r_w2o = np.zeros(3, dtype=np.float32)
+    r_in_obj = 0.0
+    min_w2o_dist = 4.0
+    obj_above_sh = 0.0
+
+    ocx_norm = ocy_norm = None
+    if obj_bbox is not None:
+        ox1, oy1, ox2, oy2 = obj_bbox
+        ocx = (ox1 + ox2) / 2.0
+        ocy = (oy1 + oy2) / 2.0
+        ow = max(ox2 - ox1, 1.0)
+        oh = max(oy2 - oy1, 1.0)
+        ocx_norm = float(np.clip((ocx - cx) / scale, -4.0, 4.0))
+        ocy_norm = float(np.clip((ocy - cy) / scale, -4.0, 4.0))
+        obj_rel_center[:] = (ocx_norm, ocy_norm)
+        obj_rel_size[:] = (
+            float(np.clip(ow / scale, 0.0, 3.0)),
+            float(np.clip(oh / scale, 0.0, 3.0)),
+        )
+
+        # Left wrist (9) and Right wrist (10) relative to object
+        dists = []
+        for idx, vec_out in ((9, l_w2o), (10, r_w2o)):
+            if kps[idx, 2] > 0.15:
+                dx = float(np.clip((ocx - kps[idx, 0]) / scale, -4.0, 4.0))
+                dy = float(np.clip((ocy - kps[idx, 1]) / scale, -4.0, 4.0))
+                d = min(4.0, math.hypot(dx, dy))
+                vec_out[:] = (dx, dy, d)
+                dists.append(d)
+                in_box = 1.0 if (ox1 <= kps[idx, 0] <= ox2 and oy1 <= kps[idx, 1] <= oy2) else 0.0
+                if idx == 9:
+                    l_in_obj = in_box
+                else:
+                    r_in_obj = in_box
+        if dists:
+            min_w2o_dist = min(dists)
+
+        for sh_i in (5, 6):
+            if kps[sh_i, 2] > 0.20:
+                obj_above_sh = max(obj_above_sh, float(np.clip((kps[sh_i, 1] - ocy) / scale, -2.0, 2.0)))
+
+    # Arm geometry: elbow extension & wrist-above-shoulder (2 dims)
+    elbow_ext = 0.0
+    for sh_i, el_i, wr_i in ((5, 7, 9), (6, 8, 10)):
+        if kps[sh_i, 2] > 0.20 and kps[el_i, 2] > 0.20 and kps[wr_i, 2] > 0.20:
+            ba = kps[sh_i, :2] - kps[el_i, :2]
+            bc = kps[wr_i, :2] - kps[el_i, :2]
+            cos = float(np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-8))
+            ang = math.degrees(math.acos(float(np.clip(cos, -1.0, 1.0))))
+            elbow_ext = max(elbow_ext, max(0.0, (ang - 90.0) / 90.0))
+
+    wrist_above_sh = 0.0
+    for wr_i, sh_i in ((9, 5), (10, 6)):
+        if kps[wr_i, 2] > 0.20 and kps[sh_i, 2] > 0.20:
+            wrist_above_sh = max(
+                wrist_above_sh,
+                float(np.clip((kps[sh_i, 1] - kps[wr_i, 1]) / scale, -2.0, 2.0)),
+            )
+
+    spatial = np.array([
+        obj_visible,
+        obj_rel_center[0], obj_rel_center[1],
+        obj_rel_size[0], obj_rel_size[1],
+        l_w2o[0], l_w2o[1], l_w2o[2], l_in_obj,
+        r_w2o[0], r_w2o[1], r_w2o[2], r_in_obj,
+        min_w2o_dist,
+        elbow_ext,
+        wrist_above_sh,
+    ], dtype=np.float32)  # 16
+
+    # 3) Real frame-to-frame kinematics (11 dims)
+    l_vel = np.zeros(2, dtype=np.float32)
+    r_vel = np.zeros(2, dtype=np.float32)
+    obj_vel = np.zeros(2, dtype=np.float32)
+    d_min_dist = 0.0
+
+    lw_pos = pose[9, :2].copy() if kps[9, 2] > 0.15 else None
+    rw_pos = pose[10, :2].copy() if kps[10, 2] > 0.15 else None
+    o_pos = np.array([ocx_norm, ocy_norm], dtype=np.float32) if ocx_norm is not None else None
+
+    if prev_state is not None:
+        if lw_pos is not None and prev_state["lw"] is not None:
+            l_vel = np.clip(lw_pos - prev_state["lw"], -2.0, 2.0)
+        if rw_pos is not None and prev_state["rw"] is not None:
+            r_vel = np.clip(rw_pos - prev_state["rw"], -2.0, 2.0)
+        if o_pos is not None and prev_state["obj"] is not None:
+            obj_vel = np.clip(o_pos - prev_state["obj"], -2.0, 2.0)
+        if obj_visible > 0.5 and prev_state["obj_vis"] > 0.5:
+            d_min_dist = float(np.clip(min_w2o_dist - prev_state["min_dist"], -2.0, 2.0))
+
+    l_speed = float(np.linalg.norm(l_vel))
+    r_speed = float(np.linalg.norm(r_vel))
+    if l_speed >= r_speed:
+        max_w_speed = l_speed
+        upward = float(-l_vel[1])
+    else:
+        max_w_speed = r_speed
+        upward = float(-r_vel[1])
+    obj_speed = float(np.linalg.norm(obj_vel))
+
+    kinematics = np.array([
+        l_vel[0], l_vel[1],
+        r_vel[0], r_vel[1],
+        max_w_speed,
+        upward,
+        obj_vel[0], obj_vel[1],
+        obj_speed,
+        d_min_dist,
+        obj_above_sh,
+    ], dtype=np.float32)  # 11
+
+    feat = np.concatenate([pose_flat, spatial, kinematics], axis=0)  # 78
+    state = {
+        "lw": lw_pos,
+        "rw": rw_pos,
+        "obj": o_pos,
+        "obj_vis": obj_visible,
+        "min_dist": min_w2o_dist,
+    }
+    return feat, state
+
+
+def encode_sequence_invariant(
+    pboxes: np.ndarray,
+    kps_seq: np.ndarray,
+    obj_bboxes: np.ndarray,
+    obj_valid: np.ndarray,
+) -> np.ndarray:
+    """Encode a T-frame trajectory of raw detections into (T, FEAT_DIM) features."""
+    T = len(pboxes)
+    feats = np.zeros((T, FEAT_DIM), dtype=np.float32)
+    prev = None
+    for t in range(T):
+        ob = obj_bboxes[t] if obj_valid[t] > 0.5 else None
+        feats[t], prev = encode_frame_invariant(pboxes[t], kps_seq[t], ob, prev)
+    return feats
+
+
+# ══════════════════════════════════════════════════════════════
+# Lightweight Temporal HOI Head (~30K params)
+# ══════════════════════════════════════════════════════════════
+class DepthwiseTemporalBlock(nn.Module):
+    """Residual depthwise-separable dilated 1D conv block."""
+    def __init__(self, channels: int, kernel_size: int = 3, dilation: int = 1, dropout: float = 0.30):
+        super().__init__()
+        padding = (kernel_size - 1) * dilation // 2
+        self.dw = nn.Conv1d(
+            channels, channels, kernel_size=kernel_size,
+            padding=padding, dilation=dilation, groups=channels,
+        )
+        self.pw = nn.Conv1d(channels, channels, kernel_size=1)
+        self.norm = nn.GroupNorm(8, channels)
+        self.act = nn.GELU()
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, C, T)
+        h = self.dw(x)
+        h = self.pw(h)
+        h = self.norm(h)
+        h = self.act(h)
+        h = self.drop(h)
+        return x + h
+
+
+class HOIHead(nn.Module):
+    """
+    Lightweight Multi-Scale Depthwise 1D-TCN with Temporal Attention Pooling.
+    Input:  (B, T, FEAT_DIM) sequence of invariant frame features.
+    Output: (B, NUM_HOI) logits.
+    ~28K parameters (vs ~340K in the old 2-token single-frame Transformer).
+    """
+    def __init__(
+        self,
+        in_dim: int = FEAT_DIM,
+        d_model: int = D_MODEL,
+        num_classes: int = NUM_HOI,
+        dropout: float = 0.30,
+    ):
+        super().__init__()
+        self.in_dim = in_dim
+        self.d_model = d_model
+
+        self.in_proj = nn.Sequential(
+            nn.Linear(in_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Dropout(dropout * 0.8),
+        )
+        self.tcn = nn.Sequential(
+            DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=1, dropout=dropout),
+            DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=2, dropout=dropout),
+            DepthwiseTemporalBlock(d_model, kernel_size=3, dilation=4, dropout=dropout),
+        )
+        # Temporal attention pooling focuses on peak action frames inside noisy clips
+        self.attn_pool = nn.Linear(d_model, 1)
+        self.classifier = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, num_classes),
+        )
+
+    def forward(self, seq_feat: torch.Tensor) -> torch.Tensor:
+        if seq_feat.dim() == 2:
+            seq_feat = seq_feat.unsqueeze(1)  # (B, 1, F) fallback
+        h = self.in_proj(seq_feat)            # (B, T, C)
+        h_t = self.tcn(h.transpose(1, 2))     # (B, C, T)
+        h = h_t.transpose(1, 2)               # (B, T, C)
+
+        attn_w = F.softmax(self.attn_pool(h), dim=1)     # (B, T, 1)
+        pooled_attn = (h * attn_w).sum(dim=1)            # (B, C)
+        pooled_max = h.max(dim=1).values                 # (B, C)
+        fused = torch.cat([pooled_attn, pooled_max], dim=1)  # (B, 2C)
+        return self.classifier(fused)
+
+
+# ══════════════════════════════════════════════════════════════
+# Unified 1-Pass HOI Network (synced with hoi_pipeline.py & test_hoi.py)
+# ══════════════════════════════════════════════════════════════
+class OnePassHOINet(nn.Module):
+    """
+    Unified 1-pass inference & training module:
+      - Frozen pretrained YOLO pose + object perception (lazy-loaded on first
+        image predict so pure feature-sequence training stays fast & lightweight).
+      - Rolling T-frame invariant feature buffer.
+      - Lightweight Temporal 1D-TCN `HOIHead` (no hardcoded geometry/state-machine
+        overrides).
+    """
+    def __init__(
+        self,
+        yolo_pose_path: str = "yolov8n-pose.pt",
+        yolo_det_path:  str = "yolov8n.pt",
+        seq_len:        int = SEQ_LEN,
+        d_model:        int = D_MODEL,
+        smooth_alpha:   float = 0.50,
+        device:         Optional[str] = None,
+    ):
+        super().__init__()
+        self.yolo_pose_path = yolo_pose_path
+        self.yolo_det_path = yolo_det_path
+        self.seq_len = seq_len
+        self.device_str = device or (
+            "mps" if torch.backends.mps.is_available() else
+            "cuda" if torch.cuda.is_available() else "cpu"
+        )
+
+        self.head = HOIHead(in_dim=FEAT_DIM, d_model=d_model, num_classes=NUM_HOI)
+        self.smoother = TemporalSmoother(alpha=smooth_alpha)
+
+        self._yolo_pose = None
+        self._yolo_det = None
+        self._feat_buf: deque = deque(maxlen=seq_len)
+        self._prev_state: Optional[dict] = None
+        self._fidx = 0
+
+    def _ensure_perception(self):
+        if self._yolo_pose is not None and self._yolo_det is not None:
+            return
+        from ultralytics import YOLO
+        print(f"[HOI] Loading frozen perception: {self.yolo_pose_path} + {self.yolo_det_path}")
+        self._yolo_pose = YOLO(self.yolo_pose_path)
+        self._yolo_det = YOLO(self.yolo_det_path)
+        dummy = np.zeros((480, 640, 3), dtype=np.uint8)
+        self._yolo_pose(dummy, classes=[PERSON_CLS], conf=PERSON_CONF,
+                        imgsz=480, verbose=False, device=self.device_str)
+        self._yolo_det(dummy, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
+                       imgsz=480, verbose=False, device=self.device_str)
+        print("[HOI] Perception warmed up.")
+
+    def reset_temporal_state(self):
+        self._feat_buf.clear()
+        self._prev_state = None
+        self.smoother.reset()
+        self._fidx = 0
+
+    def forward(self, seq_feat: torch.Tensor) -> torch.Tensor:
+        return self.head(seq_feat)
+
+    @torch.no_grad()
+    def predict(self, frame_bgr: np.ndarray, debug: bool = False) -> HOIResult:
+        """Single-call frame-to-HOI prediction using the rolling temporal window."""
+        self._ensure_perception()
+        self.head.eval()
+        self._fidx += 1
+        H, W = frame_bgr.shape[:2]
+
+        pose_results = self._yolo_pose(
+            frame_bgr, classes=[PERSON_CLS], conf=PERSON_CONF,
+            imgsz=480, verbose=False, device=self.device_str,
+        )
+        det_results = self._yolo_det(
+            frame_bgr, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
+            imgsz=480, verbose=False, device=self.device_str,
+        )
+
+        if debug and self._fidx % 10 == 0:
+            r0 = det_results[0]
+            print(f"\n--- Frame {self._fidx} ---")
+            if r0.boxes is not None and len(r0.boxes):
+                for box in r0.boxes:
+                    cid = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    name = self._yolo_det.names.get(cid, str(cid))
+                    print(f"  det cls={cid:3d} ({name:<20}) conf={conf:.2f}")
+            else:
+                print("  det: (no detections)")
+
+        persons, obj_bbox = parse_yolo_pair(pose_results[0], det_results[0], H, W)
+
+        if not persons:
+            self._prev_state = None
+            empty = {c: (1.0 if c == "no_interaction" else 0.0) for c in HOI_CLASSES}
+            sm = self.smoother.update(empty)
+            return HOIResult(
+                hoi_class="no_interaction", confidence=round(sm["no_interaction"], 3),
+                scores=sm, person_bbox=None, ball_bbox=obj_bbox,
+                keypoints=None, frame_idx=self._fidx,
+            )
+
+        if obj_bbox is not None:
+            ocx = (obj_bbox[0] + obj_bbox[2]) / 2.0
+            ocy = (obj_bbox[1] + obj_bbox[3]) / 2.0
+            person = min(persons, key=lambda p: _box_dist(p["bbox"], ocx, ocy))
+        else:
+            person = persons[0]
+
+        pbox = person["bbox"]
+        kps = person["kps"]
+
+        feat, self._prev_state = encode_frame_invariant(pbox, kps, obj_bbox, self._prev_state)
+        self._feat_buf.append(feat)
+
+        # Pad the start of the buffer by repeating the earliest available frame
+        buf_list = list(self._feat_buf)
+        if len(buf_list) < self.seq_len:
+            pad = [buf_list[0]] * (self.seq_len - len(buf_list))
+            buf_list = pad + buf_list
+
+        seq_np = np.stack(buf_list, axis=0)  # (T, FEAT_DIM)
+        head_device = next(self.head.parameters()).device
+        seq_t = torch.from_numpy(seq_np).unsqueeze(0).to(head_device)
+        logits = self.head(seq_t)
+        probs = F.softmax(logits, dim=1)[0].cpu().numpy()
+
+        frame_scores = {c: float(probs[i]) for i, c in enumerate(HOI_CLASSES)}
+        smoothed = self.smoother.update(frame_scores)
+        best = max(smoothed, key=smoothed.get)
+
+        return HOIResult(
+            hoi_class=best,
+            confidence=round(smoothed[best], 3),
+            scores=smoothed,
+            person_bbox=pbox,
+            ball_bbox=obj_bbox,
+            keypoints=kps,
+            frame_idx=self._fidx,
+        )
+
+    def save_head(self, path: str):
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        torch.save({
+            "state_dict": self.head.state_dict(),
+            "in_dim": self.head.in_dim,
+            "d_model": self.head.d_model,
+            "seq_len": self.seq_len,
+            "classes": HOI_CLASSES,
+        }, path)
+        print(f"[HOI] HOI head saved → {path}")
+
+    def load_head(self, path: str):
+        try:
+            ckpt = torch.load(path, map_location=self.device_str, weights_only=False)
+            state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+            self.head.load_state_dict(state)
+            print(f"[HOI] HOI head loaded ← {path}")
+        except Exception as e:
+            print(f"[HOI] Could not load HOI head ({path}): {e}")
+            print("[HOI] Tip: retrain with `python test_hoi.py --train` for the new temporal head.")
+
 
 class HOIDetector:
+    """Backward-compatible wrapper around `OnePassHOINet` used by `test_hoi.py`."""
     def __init__(
         self,
         hoi_head_path: Optional[str] = None,
         yolo_path:     str = "yolov8n-pose.pt",
         device:        str = "cuda" if torch.cuda.is_available() else "cpu",
         conf:          float = 0.40,
-        smooth_alpha:  float = 0.45,
+        smooth_alpha:  float = 0.50,
     ):
-        from ultralytics import YOLO
-
         self.device = device
-        self.conf   = conf
-
-        print(f"[HOI] Loading pose model: {yolo_path}")
-        self.yolo_pose = YOLO(yolo_path)
-
-        print(f"[HOI] Loading detection model: yolov8n.pt")
-        self.yolo_det  = YOLO("yolov8n.pt")
-
-        _dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-        self.yolo_pose(_dummy, classes=[PERSON_CLS], conf=PERSON_CONF,
-                       verbose=False, device=device)
-        self.yolo_det(_dummy,  conf=OBJECT_CONF,
-                      verbose=False, device=device)
-        self.yolo = self.yolo_pose
-        print("[HOI] Both models warmed up.")
-
-        self.head = HOIHead().to(device)
+        self.conf = conf
+        self.net = OnePassHOINet(
+            yolo_pose_path=yolo_path,
+            yolo_det_path="yolov8n.pt",
+            smooth_alpha=smooth_alpha,
+            device=device,
+        ).to(device)
+        self.net._ensure_perception()
         if hoi_head_path:
-            self._load_head(hoi_head_path)
+            self.net.load_head(hoi_head_path)
         else:
             print("[HOI] No HOI head weights given — using random weights.")
-
+        self.head = self.net.head
         self.head.eval()
-        self.smoother      = AsymmetricSmoother()
-        self.wrist_vel     = WristVelocityTracker(history=6)
-        self._ballistic    = BallisticTracker()
-        self._bbox_smooth  = BBoxSmoother(alpha=0.75) 
-        self._throw_sm     = ThrowStateMachine()
-        self._prev_wrist_to_obj_dist = None
-        self._fidx = 0
-        self._last_confirmed_obj_bbox = None   
-        self._frames_since_detection  = 0
         print(f"[HOI] Ready on {device}.")
 
     def predict(self, frame_bgr: np.ndarray, debug: bool = False) -> HOIResult:
-        self._fidx += 1
-        H, W = frame_bgr.shape[:2]
+        return self.net.predict(frame_bgr, debug=debug)
 
-        pose_results = self.yolo_pose(
-            frame_bgr, classes=[PERSON_CLS], conf=PERSON_CONF,
-            imgsz=480, verbose=False, device=self.device,
-        )
-        det_results = self.yolo_det(
-            frame_bgr, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
-            imgsz=480, verbose=False, device=self.device,
-        )
+    def reset(self):
+        self.net.reset_temporal_state()
 
-        if debug and self._fidx % 10 == 0:
-            print(f"\n--- Frame {self._fidx} ---")
-            r0 = det_results[0]
-            if r0.boxes is not None and len(r0.boxes):
-                for box in r0.boxes:
-                    cid  = int(box.cls[0])
-                    conf = float(box.conf[0])
-                    name = self.yolo_det.names.get(cid, str(cid))
-                    print(f"  det cls={cid:3d} ({name:<20}) conf={conf:.2f}")
-            else:
-                print("  det: (no detections)")
-            print(f"  OBJECT_CONF threshold: {OBJECT_CONF}")
+    def train_mode(self):
+        self.head.train()
 
-        persons, raw_ball_bbox = self._parse_two_results(
-            pose_results[0], det_results[0], H, W
-        )
-        # Track how long since we had a real detection
-        if raw_ball_bbox is not None:
-            self._last_confirmed_obj_bbox = raw_ball_bbox.copy()
-            self._frames_since_detection  = 0
-        else:
-            self._frames_since_detection += 1
-
-        # If detection just dropped but we recently had it, anchor to wrist
-        # Only activate within 20 frames of last confirmed detection
-        if raw_ball_bbox is None and self._frames_since_detection <= 20 and persons:
-            kps_tmp  = persons[0]["kps"]
-            best_wc  = -1.0
-            best_wx  = best_wy = None
-            for idx in (9, 10):
-                wx, wy, wc = float(kps_tmp[idx][0]), float(kps_tmp[idx][1]), float(kps_tmp[idx][2])
-                if wc > best_wc:
-                    best_wc  = wc
-                    best_wx, best_wy = wx, wy
-
-            if best_wc > 0.20 and best_wx is not None:
-                # Use last known object size, centered on wrist
-                if self._last_confirmed_obj_bbox is not None:
-                    lx1,ly1,lx2,ly2 = self._last_confirmed_obj_bbox
-                    half_w = (lx2 - lx1) / 2
-                    half_h = (ly2 - ly1) / 2
-                else:
-                    half_w = half_h = 40
-                raw_ball_bbox = np.array([
-                    best_wx - half_w, best_wy - half_h,
-                    best_wx + half_w, best_wy + half_h,
-                ], dtype=np.float32)
-
-        # Clamp raw detection to frame (FIX 6)
-        if raw_ball_bbox is not None:
-            raw_ball_bbox = _clamp_bbox(raw_ball_bbox, W, H)
-
-        # BBox smoother before ballistic (FIX 5)
-        smoothed_obj = self._bbox_smooth.update(raw_ball_bbox)
-
-        
-
-        # Ballistic prediction if detector misses
-        ball_bbox = self._ballistic.update(smoothed_obj)
-
-        if ball_bbox is not None:
-            ball_bbox = _clamp_bbox(ball_bbox, W, H)
-
-        if ball_bbox is None or not persons:
-            # Only reset throw state if we've been missing for a while
-            if not self._ballistic.coasting:
-                self._throw_sm.reset()
-            empty = {c: (1.0 if c == "no_interaction" else 0.0) for c in HOI_CLASSES}
-            sm    = self.smoother.update(empty)
-            pb    = persons[0]["bbox"] if persons else None
-            kp    = persons[0]["kps"]  if persons else None
-            return HOIResult(
-                hoi_class="no_interaction", confidence=sm["no_interaction"],
-                scores=sm, person_bbox=pb, ball_bbox=ball_bbox,
-                keypoints=kp, frame_idx=self._fidx,
-            )
-
-        bcx    = (ball_bbox[0] + ball_bbox[2]) / 2
-        bcy    = (ball_bbox[1] + ball_bbox[3]) / 2
-        person = min(persons, key=lambda p: _box_dist(p["bbox"], bcx, bcy))
-        pbox   = person["bbox"]
-        kps    = person["kps"]
-
-        person_crop  = _crop_and_resize(frame_bgr, pbox, CROP_SIZE)
-        ball_crop    = _crop_and_resize(frame_bgr, ball_bbox, CROP_SIZE)
-        pose_feat    = _encode_pose(kps, W, H)
-        vel_feat     = self.wrist_vel.update(kps, W, H)
-        spatial_feat = _encode_spatial(pbox, ball_bbox, W, H, kps=kps, vel_feat=vel_feat)
-
-        with torch.no_grad():
-            pc = _to_tensor(person_crop, self.device).unsqueeze(0)
-            bc = _to_tensor(ball_crop,   self.device).unsqueeze(0)
-            pf = torch.tensor(pose_feat,    dtype=torch.float32).unsqueeze(0).to(self.device)
-            sf = torch.tensor(spatial_feat, dtype=torch.float32).unsqueeze(0).to(self.device)
-            logits = self.head(pc, bc, pf, sf)
-            probs  = F.softmax(logits, dim=1)[0].cpu().numpy()
-
-        frame_scores      = {c: float(probs[i]) for i, c in enumerate(HOI_CLASSES)}
-        wrist_to_obj_dist = float(np.linalg.norm(spatial_feat[10:12]))
-        vel_speed         = float(vel_feat[0])
-        vel_direction     = float(vel_feat[1])
-
-        # Blend neural net with geometry-based scores (0.70 net / 0.30 geometry)
-        # Since net has weak/random weights, geometry dominates until retrained
-        geo_scores = _geometry_hoi_scores(pbox, ball_bbox, kps, vel_feat, W, H)
-        NET_WEIGHT = 0.70
-        GEO_WEIGHT = 0.30
-        frame_scores = {
-            c: NET_WEIGHT * frame_scores.get(c, 0.0) + GEO_WEIGHT * geo_scores.get(c, 0.0)
-            for c in HOI_CLASSES
-        }
-        total = sum(frame_scores.values()) + 1e-9
-        frame_scores = {c: v / total for c, v in frame_scores.items()}
-
-        frame_scores = self._throw_sm.update(
-            vel_speed, vel_direction, wrist_to_obj_dist, frame_scores,
-        )
-        self._prev_wrist_to_obj_dist = wrist_to_obj_dist
-
-        smoothed = self.smoother.update(frame_scores)
-        best     = max(smoothed, key=smoothed.get)
-
-        return HOIResult(
-            hoi_class=best, confidence=round(smoothed[best], 3),
-            scores=smoothed, person_bbox=pbox, ball_bbox=ball_bbox,
-            keypoints=kps, frame_idx=self._fidx,
-        )
-
-    # ── internal helpers ────────────────────────────────────────────────────
-
-    def train_mode(self): self.head.train()
-    def eval_mode(self):  self.head.eval()
+    def eval_mode(self):
+        self.head.eval()
 
     def save_head(self, path: str):
-        import os
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        torch.save(self.head.state_dict(), path)
-        print(f"[HOI] HOI head saved → {path}")
+        self.net.save_head(path)
 
-    def _load_head(self, path: str):
-        try:
-            self.head.load_state_dict(torch.load(path, map_location=self.device))
-            print(f"[HOI] HOI head loaded ← {path}")
-        except Exception as e:
-            print(f"[HOI] Could not load HOI head: {e}")
 
-    def _parse_two_results(self, pose_r, det_r, H, W):
-        # ── Persons from pose result ─────────────────────────────────────
-        persons   = []
-        kp_data   = pose_r.keypoints.data if pose_r.keypoints is not None else None
-        kp_cursor = 0
-        if pose_r.boxes is not None:
-            for box in pose_r.boxes:
-                cls  = int(box.cls[0])
-                conf = float(box.conf[0])
-                bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
-                if cls == PERSON_CLS and conf >= PERSON_CONF:
-                    kps = (kp_data[kp_cursor].cpu().numpy()
-                           if kp_data is not None and kp_cursor < len(kp_data)
-                           else np.zeros((17, 3), dtype=np.float32))
-                    persons.append({"bbox": _clamp_bbox(bbox, W, H), "kps": kps})
-                kp_cursor += 1
+def model_summary(model: nn.Module):
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[Model] {model.__class__.__name__}: total={total:,} params  trainable={trainable:,}")
 
-        # ── Raw objects from detection result ────────────────────────────
-        raw_objects = []
-        if det_r.boxes is not None:
-            for box in det_r.boxes:
-                cls  = int(box.cls[0])
-                conf = float(box.conf[0])
-                bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
-                if cls != PERSON_CLS:
-                    raw_objects.append({"bbox": _clamp_bbox(bbox, W, H),
-                                        "conf": conf, "cls": cls})
 
-        if not raw_objects or not persons:
-            # No objects or no persons — no interaction
-            return persons, None
+# ══════════════════════════════════════════════════════════════
+# Clip Extraction, Caching & Sequence Augmentation
+# ══════════════════════════════════════════════════════════════
+def _discover_clips(data_root: str) -> List[Tuple[str, int, List[str]]]:
+    """
+    Discover clips under data/<class>/<clip_dir>/*.jpg.
+    Returns list of (clip_key, label_idx, sorted_frame_paths).
+    """
+    root = Path(data_root)
+    clips: List[Tuple[str, int, List[str]]] = []
+    for lbl_idx, label in enumerate(HOI_CLASSES):
+        lbl_dir = root / label
+        if not lbl_dir.exists():
+            continue
+        # Group by parent directory (e.g. clip_0001_frames/)
+        by_dir: Dict[Path, List[str]] = {}
+        for fpath in sorted(lbl_dir.rglob("*.jpg")):
+            by_dir.setdefault(fpath.parent, []).append(str(fpath))
+        for cdir in sorted(by_dir.keys()):
+            frames = sorted(by_dir[cdir])
+            if len(frames) >= 2:
+                clip_key = f"{label}__{cdir.name}"
+                clips.append((clip_key, lbl_idx, frames))
+    return clips
 
-        # ── Area filter relative to person bbox (FIX 1, 2) ──────────────
-        px1, py1, px2, py2 = persons[0]["bbox"]
-        person_area = max((px2 - px1) * (py2 - py1), 1.0)
 
-        def obj_area(o):
-            b = o["bbox"]
-            return max((b[2] - b[0]) * (b[3] - b[1]), 1.0)
+def _extract_or_load_clips(
+    data_root: str,
+    yolo_pose_path: str = "yolov8n-pose.pt",
+    yolo_det_path: str = "yolov8n.pt",
+    device: str = "cpu",
+    force_reextract: bool = False,
+) -> List[dict]:
+    """
+    Extract raw per-frame person bboxes, keypoints, and object bboxes using BOTH
+    yolov8n-pose.pt and yolov8n.pt, and cache each clip to data/.hoi_cache/*.npz.
+    """
+    clips_meta = _discover_clips(data_root)
+    if not clips_meta:
+        return []
 
-        objects = []
-        for o in raw_objects:
-            a     = obj_area(o)
-            ratio = a / person_area
-            if MIN_OBJ_PERSON_AREA_RATIO <= ratio <= MAX_OBJ_PERSON_AREA_RATIO:
-                # Accept lower confidence if object is small (thin objects like pens)
-                min_conf = 0.15 if ratio < 0.05 else MIN_OBJECT_CONF_FINAL
-                if o["conf"] >= min_conf:
-                    objects.append(o)
+    cache_dir = Path(data_root) / ".hoi_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # If strict filter removes everything, fall back to looser area check
-        if not objects:
-            objects = [o for o in raw_objects
-                       if obj_area(o) / person_area >= MIN_OBJ_PERSON_AREA_RATIO * 0.4
-                       and o["conf"] >= 0.12]  
+    yolo_pose = None
+    yolo_det = None
+    loaded: List[dict] = []
+    to_extract = 0
 
-        if not objects:
-            return persons, None
-        
-        
+    for clip_key, lbl_idx, frames in clips_meta:
+        sig = hashlib.md5(f"{clip_key}:{len(frames)}".encode()).hexdigest()[:8]
+        cache_path = cache_dir / f"{clip_key}_{sig}.npz"
 
-        # ── IoU-based dedup — remove heavily overlapping boxes (FIX 1) ──
-        objects.sort(key=lambda o: o["conf"], reverse=True)
-        kept = []
-        for o in objects:
-            if not any(_iou(o["bbox"], k["bbox"]) > 0.55 for k in kept):
-                kept.append(o)
-        objects = kept
+        if cache_path.exists() and not force_reextract:
+            arr = np.load(cache_path)
+            loaded.append({
+                "clip_key": clip_key,
+                "label": int(lbl_idx),
+                "pboxes": arr["pboxes"].astype(np.float32),
+                "kps": arr["kps"].astype(np.float32),
+                "obj_bboxes": arr["obj_bboxes"].astype(np.float32),
+                "obj_valid": arr["obj_valid"].astype(np.float32),
+                "W": int(arr["W"]),
+                "H": int(arr["H"]),
+                "motion": arr["motion"].astype(np.float32),
+            })
+            continue
 
-        # ── Wrist-proximity search (FIX 3) ───────────────────────────────
-        kps    = persons[0]["kps"]
-        person_w = px2 - px1
-        max_wrist_dist = person_w * WRIST_SEARCH_RATIO   # relative to person
+        if yolo_pose is None:
+            from ultralytics import YOLO
+            print(f"[Cache] Extracting pose + object trajectories into {cache_dir} (one-time)...")
+            yolo_pose = YOLO(yolo_pose_path)
+            yolo_det = YOLO(yolo_det_path)
 
-        wrists = [(float(kps[i][0]), float(kps[i][1]))
-                  for i in (9, 10) if float(kps[i][2]) > 0.10]  # lowered from 0.25
+        to_extract += 1
+        N = len(frames)
+        pboxes = np.zeros((N, 4), dtype=np.float32)
+        kps_arr = np.zeros((N, NUM_KP, 3), dtype=np.float32)
+        obj_bboxes = np.zeros((N, 4), dtype=np.float32)
+        obj_valid = np.zeros((N,), dtype=np.float32)
+        W_ref, H_ref = 640, 480
 
-        best_obj = None
-
-        if wrists:
-            def wdist(obj):
-                ocx = (obj["bbox"][0] + obj["bbox"][2]) / 2
-                ocy = (obj["bbox"][1] + obj["bbox"][3]) / 2
-                return min(math.hypot(ocx - wx, ocy - wy) for wx, wy in wrists)
-
-            nearby = [o for o in objects if wdist(o) < max_wrist_dist]
-            if nearby:
-                best_obj = min(nearby, key=wdist)["bbox"]
-
-        # FIX 4: Fallback — wrist-based search failed, try person-interior
-        if best_obj is None:
-            pcx = (px1 + px2) / 2
-            pcy = (py1 + py2) / 2
-            interior = [o for o in objects
-                        if px1 < (o["bbox"][0] + o["bbox"][2]) / 2 < px2
-                        and py1 < (o["bbox"][1] + o["bbox"][3]) / 2 < py2]
-            if interior:
-                best_obj = min(
-                    interior,
-                    key=lambda o: math.hypot(
-                        (o["bbox"][0]+o["bbox"][2])/2 - pcx,
-                        (o["bbox"][1]+o["bbox"][3])/2 - pcy,
-                    )
-                )["bbox"]
-
-        # Final fallback — highest-confidence object
-        if best_obj is None:
-            return persons, None
-
-        return persons, best_obj
-
-    # kept for dataset compatibility
-    def _parse_yolo(self, r, H, W):
-        persons  = []
-        objects  = []
-        kp_data  = r.keypoints.data if r.keypoints is not None else None
-        kp_cursor = 0
-        for box in r.boxes:
-            cls  = int(box.cls[0])
-            conf = float(box.conf[0])
-            bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
-            if cls == PERSON_CLS:
-                kps = (kp_data[kp_cursor].cpu().numpy()
-                       if kp_data is not None and kp_cursor < len(kp_data)
-                       else np.zeros((17, 3), dtype=np.float32))
-                kp_cursor += 1
-                if conf >= PERSON_CONF:
-                    persons.append({"bbox": bbox, "kps": kps})
-            elif cls in OBJECT_CLASSES and conf >= OBJECT_CONF:
-                objects.append({"bbox": bbox, "conf": conf, "cls": cls})
-        best_obj_bbox = None
-        if objects and persons:
-            kps    = persons[0]["kps"]
-            wrists = [(float(kps[i][0]), float(kps[i][1]))
-                      for i in (9, 10) if kps[i][2] > 0.2]
-            if wrists:
-                def wrist_dist(obj):
-                    ocx = (obj["bbox"][0] + obj["bbox"][2]) / 2
-                    ocy = (obj["bbox"][1] + obj["bbox"][3]) / 2
-                    return min(math.hypot(ocx-wx, ocy-wy) for wx, wy in wrists)
-                best_obj_bbox = min(objects, key=wrist_dist)["bbox"]
+        for fi, fpath in enumerate(frames):
+            frame = cv2.imread(fpath)
+            if frame is None:
+                continue
+            H, W = frame.shape[:2]
+            W_ref, H_ref = W, H
+            pose_r = yolo_pose(
+                frame, classes=[PERSON_CLS], conf=PERSON_CONF,
+                imgsz=480, verbose=False, device=device,
+            )[0]
+            det_r = yolo_det(
+                frame, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
+                imgsz=480, verbose=False, device=device,
+            )[0]
+            persons, obj_bbox = parse_yolo_pair(pose_r, det_r, H, W)
+            if persons:
+                if obj_bbox is not None:
+                    ocx = (obj_bbox[0] + obj_bbox[2]) / 2.0
+                    ocy = (obj_bbox[1] + obj_bbox[3]) / 2.0
+                    person = min(persons, key=lambda p: _box_dist(p["bbox"], ocx, ocy))
+                else:
+                    person = persons[0]
+                pboxes[fi] = person["bbox"]
+                kps_arr[fi] = person["kps"]
             else:
-                best_obj_bbox = max(objects, key=lambda o: o["conf"])["bbox"]
-        elif objects:
-            best_obj_bbox = max(objects, key=lambda o: o["conf"])["bbox"]
-        return persons, best_obj_bbox
+                pboxes[fi] = np.array([0, 0, W, H], dtype=np.float32)
+
+            if obj_bbox is not None:
+                obj_bboxes[fi] = obj_bbox
+                obj_valid[fi] = 1.0
+
+        # Compute per-frame motion energy (wrist + object speed) for motion-aware sampling
+        seq_feats = encode_sequence_invariant(pboxes, kps_arr, obj_bboxes, obj_valid)
+        # indices 71 (max_w_speed), 75 (obj_speed), 76 (|d_min_dist|)
+        motion = seq_feats[:, 71] + seq_feats[:, 75] + np.abs(seq_feats[:, 76])
+
+        np.savez_compressed(
+            cache_path,
+            pboxes=pboxes,
+            kps=kps_arr,
+            obj_bboxes=obj_bboxes,
+            obj_valid=obj_valid,
+            W=np.int32(W_ref),
+            H=np.int32(H_ref),
+            motion=motion.astype(np.float32),
+        )
+        loaded.append({
+            "clip_key": clip_key,
+            "label": int(lbl_idx),
+            "pboxes": pboxes,
+            "kps": kps_arr,
+            "obj_bboxes": obj_bboxes,
+            "obj_valid": obj_valid,
+            "W": W_ref,
+            "H": H_ref,
+            "motion": motion.astype(np.float32),
+        })
+        if to_extract % 10 == 0:
+            print(f"  [Cache] Extracted {to_extract} clips so far...")
+
+    if to_extract > 0:
+        print(f"[Cache] Finished extracting {to_extract} new clips ({len(loaded)} total).")
+    return loaded
+
+
+def _augment_raw_window(
+    pboxes: np.ndarray,
+    kps: np.ndarray,
+    obj_bboxes: np.ndarray,
+    obj_valid: np.ndarray,
+    W: int,
+    H: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Sequence-consistent geometric & detection-dropout augmentations:
+      - 50% horizontal mirror flip (with COCO left/right keypoint swap)
+      - Random slight 2D rotation (±10°) & scale jitter (0.9–1.1) around clip center
+      - Keypoint & bbox Gaussian jitter
+      - Random object / wrist dropout to simulate motion blur / missed detections
+    """
+    pboxes = pboxes.copy()
+    kps = kps.copy()
+    obj_bboxes = obj_bboxes.copy()
+    obj_valid = obj_valid.copy()
+    T = len(pboxes)
+
+    # 1) Horizontal flip (doubles effective data & prevents handedness overfitting)
+    if random.random() < 0.5:
+        pboxes[:, [0, 2]] = W - pboxes[:, [2, 0]]
+        obj_bboxes[:, [0, 2]] = W - obj_bboxes[:, [2, 0]]
+        vis = kps[:, :, 2] > 0.05
+        kps[:, :, 0] = np.where(vis, W - kps[:, :, 0], kps[:, :, 0])
+        for li, ri in KP_FLIP_PAIRS:
+            tmp = kps[:, li, :].copy()
+            kps[:, li, :] = kps[:, ri, :]
+            kps[:, ri, :] = tmp
+
+    # 2) Small consistent 2D rotation (±10 deg) + scale jitter around mean person center
+    if random.random() < 0.7:
+        angle = math.radians(random.uniform(-10.0, 10.0))
+        sc = random.uniform(0.90, 1.10)
+        ca, sa = math.cos(angle) * sc, math.sin(angle) * sc
+        cx0 = float(np.mean((pboxes[:, 0] + pboxes[:, 2]) / 2.0))
+        cy0 = float(np.mean((pboxes[:, 1] + pboxes[:, 3]) / 2.0))
+
+        dx = kps[:, :, 0] - cx0
+        dy = kps[:, :, 1] - cy0
+        vis = kps[:, :, 2] > 0.05
+        kps[:, :, 0] = np.where(vis, cx0 + ca * dx - sa * dy, kps[:, :, 0])
+        kps[:, :, 1] = np.where(vis, cy0 + sa * dx + ca * dy, kps[:, :, 1])
+
+        # Rotate object centers and scale sizes
+        ocx = (obj_bboxes[:, 0] + obj_bboxes[:, 2]) / 2.0
+        ocy = (obj_bboxes[:, 1] + obj_bboxes[:, 3]) / 2.0
+        ow = (obj_bboxes[:, 2] - obj_bboxes[:, 0]) * sc
+        oh = (obj_bboxes[:, 3] - obj_bboxes[:, 1]) * sc
+        odx, ody = ocx - cx0, ocy - cy0
+        nocx = cx0 + ca * odx - sa * ody
+        nocy = cy0 + sa * odx + ca * ody
+        obj_bboxes[:, 0] = nocx - ow / 2.0
+        obj_bboxes[:, 2] = nocx + ow / 2.0
+        obj_bboxes[:, 1] = nocy - oh / 2.0
+        obj_bboxes[:, 3] = nocy + oh / 2.0
+
+    # 3) Keypoint & object Gaussian noise
+    kp_noise = np.random.normal(0.0, 2.5, size=(T, NUM_KP, 2)).astype(np.float32)
+    vis = (kps[:, :, 2:3] > 0.15).astype(np.float32)
+    kps[:, :, :2] += kp_noise * vis
+    obj_bboxes += np.random.normal(0.0, 2.0, size=obj_bboxes.shape).astype(np.float32)
+
+    # 4) Detection dropout (simulate motion blur / momentary YOLO misses)
+    if random.random() < 0.25 and T >= 4:
+        drop_len = random.randint(1, min(4, T // 3))
+        start = random.randint(0, T - drop_len)
+        obj_valid[start:start + drop_len] = 0.0
+    if random.random() < 0.15:
+        wr = random.choice([9, 10])
+        t_drop = random.randint(0, T - 1)
+        kps[t_drop, wr, 2] = 0.0
+
+    return pboxes, kps, obj_bboxes, obj_valid
+
+
+def _sample_window_indices(
+    n_frames: int,
+    seq_len: int,
+    motion: np.ndarray,
+    label: int,
+    train: bool,
+    window_idx: int = 0,
+    windows_per_clip: int = 1,
+) -> np.ndarray:
+    """
+    Select `seq_len` frame indices from a clip:
+      - During training: random speed perturbation (0.75x–1.25x) and motion-biased
+        centering for dynamic classes (`throwing`, `catching`) so idle start/end
+        frames don't drown out the actual action.
+      - During validation: deterministic evenly-spaced / peak-centered windows.
+    """
+    if n_frames <= 1:
+        return np.zeros(seq_len, dtype=np.int64)
+
+    if train:
+        speed = random.uniform(0.75, 1.25)
+        span = max(2, int(round(seq_len * speed)))
+        span = min(span, n_frames)
+
+        if label in DYNAMIC_CLASSES and n_frames > span and float(motion.max()) > 1e-4:
+            # Smooth motion energy over `span` frames to find active action region
+            kernel = np.ones(span, dtype=np.float32) / span
+            energy = np.convolve(motion, kernel, mode="valid")
+            # Sample proportional to energy^2 (biased toward active throw/catch window)
+            probs = (energy + 1e-4) ** 2
+            probs /= probs.sum()
+            start = int(np.random.choice(len(probs), p=probs))
+        else:
+            start = random.randint(0, max(0, n_frames - span))
+
+        idxs = np.linspace(start, min(n_frames - 1, start + span - 1), seq_len)
+        return np.round(idxs).astype(np.int64)
+
+    # Deterministic validation sampling
+    span = min(seq_len, n_frames)
+    if label in DYNAMIC_CLASSES and n_frames > span and float(motion.max()) > 1e-4:
+        kernel = np.ones(span, dtype=np.float32) / span
+        energy = np.convolve(motion, kernel, mode="valid")
+        peak_start = int(np.argmax(energy))
+        if windows_per_clip == 1:
+            start = peak_start
+        else:
+            # Peak window + slight offsets around peak
+            offset = (window_idx - windows_per_clip // 2) * max(1, span // 3)
+            start = int(np.clip(peak_start + offset, 0, n_frames - span))
+    else:
+        max_start = max(0, n_frames - span)
+        if windows_per_clip <= 1:
+            start = max_start // 2
+        else:
+            start = int(round(window_idx * max_start / (windows_per_clip - 1)))
+
+    idxs = np.linspace(start, min(n_frames - 1, start + span - 1), seq_len)
+    return np.round(idxs).astype(np.int64)
 
 
 # ══════════════════════════════════════════════════════════════
-# Training
+# Dataset & Loss
 # ══════════════════════════════════════════════════════════════
+class HOIDataset(torch.utils.data.Dataset):
+    """
+    Clip-level temporal sequence dataset:
+      - Uses BOTH yolov8n-pose.pt and yolov8n.pt (cached in data/.hoi_cache/).
+      - Stratified clip-level split (`split="train" | "val" | "all"`).
+      - Returns `(seq_feat [T, FEAT_DIM], label)` with real velocities and
+        zero synthetic label leakage.
+    """
+    def __init__(
+        self,
+        data_root:        str = "data",
+        split:            str = "train",
+        val_ratio:        float = 0.20,
+        seq_len:          int = SEQ_LEN,
+        windows_per_clip: int = 6,
+        seed:             int = 42,
+        yolo_path:        str = "yolov8n-pose.pt",
+        yolo_det_path:    str = "yolov8n.pt",
+        device:           str = "cpu",
+        force_reextract:  bool = False,
+        **kwargs,
+    ):
+        self.split = split
+        self.seq_len = seq_len
+        self.train_mode = (split == "train")
+        self.windows_per_clip = windows_per_clip if self.train_mode else max(1, min(3, windows_per_clip))
+
+        all_clips = _extract_or_load_clips(
+            data_root=data_root,
+            yolo_pose_path=yolo_path,
+            yolo_det_path=yolo_det_path,
+            device=device,
+            force_reextract=force_reextract,
+        )
+
+        # Deterministic stratified split by clip_id (never splits frames of same clip!)
+        rng = random.Random(seed)
+        by_class: Dict[int, List[dict]] = {i: [] for i in range(NUM_HOI)}
+        for c in all_clips:
+            by_class[c["label"]].append(c)
+
+        selected: List[dict] = []
+        for cls_idx in range(NUM_HOI):
+            cls_clips = list(by_class[cls_idx])
+            rng.shuffle(cls_clips)
+            if split == "all" or len(cls_clips) <= 1:
+                selected.extend(cls_clips)
+            else:
+                n_val = max(1, int(round(len(cls_clips) * val_ratio)))
+                if split == "val":
+                    selected.extend(cls_clips[:n_val])
+                else:
+                    selected.extend(cls_clips[n_val:])
+
+        self.clips = selected
+        counts = ", ".join(
+            f"{HOI_CLASSES[i]}:{sum(1 for c in self.clips if c['label'] == i)}"
+            for i in range(NUM_HOI)
+        )
+        print(
+            f"[Dataset:{split}] {len(self.clips)} clips × {self.windows_per_clip} windows = "
+            f"{len(self)} samples  ({counts})"
+        )
+
+    def class_counts(self) -> np.ndarray:
+        counts = np.zeros(NUM_HOI, dtype=np.float32)
+        for c in self.clips:
+            counts[c["label"]] += 1.0
+        return counts
+
+    def __len__(self) -> int:
+        return len(self.clips) * self.windows_per_clip
+
+    def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        clip = self.clips[idx // self.windows_per_clip]
+        win_idx = idx % self.windows_per_clip
+        label = clip["label"]
+
+        idxs = _sample_window_indices(
+            n_frames=len(clip["pboxes"]),
+            seq_len=self.seq_len,
+            motion=clip["motion"],
+            label=label,
+            train=self.train_mode,
+            window_idx=win_idx,
+            windows_per_clip=self.windows_per_clip,
+        )
+
+        pboxes = clip["pboxes"][idxs]
+        kps = clip["kps"][idxs]
+        obj_bboxes = clip["obj_bboxes"][idxs]
+        obj_valid = clip["obj_valid"][idxs]
+
+        if self.train_mode:
+            pboxes, kps, obj_bboxes, obj_valid = _augment_raw_window(
+                pboxes, kps, obj_bboxes, obj_valid, clip["W"], clip["H"]
+            )
+
+        seq_feat = encode_sequence_invariant(pboxes, kps, obj_bboxes, obj_valid)
+        return torch.from_numpy(seq_feat), torch.tensor(label, dtype=torch.long)
+
 
 class HOILoss(nn.Module):
-    def __init__(self):
+    def __init__(self, class_weights: Optional[torch.Tensor] = None, label_smoothing: float = 0.05):
         super().__init__()
-        weights = torch.tensor([2.0, 2.0, 2.5, 1.5], dtype=torch.float32)  # class imbalance weights
-        self.ce = nn.CrossEntropyLoss(weight=weights, label_smoothing=0.05)
+        self.ce = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=label_smoothing)
 
-    def forward(self, logits, labels):
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         return self.ce(logits, labels)
 
 
-class HOIDataset(torch.utils.data.Dataset):
-    def __init__(self, data_root: str = "data",
-                 yolo_path: str = "yolov8n-pose.pt",
-                 device: str = "cpu", conf: float = 0.35):
-        from ultralytics import YOLO
-        from pathlib import Path
+def _macro_f1(preds: np.ndarray, labels: np.ndarray, num_classes: int = NUM_HOI) -> float:
+    f1s = []
+    for c in range(num_classes):
+        tp = int(((preds == c) & (labels == c)).sum())
+        fp = int(((preds == c) & (labels != c)).sum())
+        fn = int(((preds != c) & (labels == c)).sum())
+        denom = 2 * tp + fp + fn
+        if denom > 0:
+            f1s.append(2.0 * tp / denom)
+    return float(np.mean(f1s)) if f1s else 0.0
 
+
+# ══════════════════════════════════════════════════════════════
+# Trainer & Training Entrypoint
+# ══════════════════════════════════════════════════════════════
+class HOITrainer:
+    """Trainer for `OnePassHOINet` / `HOIHead` with clip-level validation & early stopping."""
+    def __init__(
+        self,
+        model:          nn.Module,
+        lr:             float = 1e-3,
+        weight_decay:   float = 1e-2,
+        device:         str = "cpu",
+        checkpoint_dir: str = "checkpoints",
+        class_weights:  Optional[torch.Tensor] = None,
+    ):
+        self.model = model.to(device)
         self.device = device
-        self.conf   = conf
-        self.yolo   = YOLO(yolo_path)
+        self.checkpoint_dir = checkpoint_dir
+        os.makedirs(checkpoint_dir, exist_ok=True)
 
-        self.samples = []
-        for lbl_idx, label in enumerate(HOI_CLASSES):
-            lbl_dir = Path(data_root) / label
-            if not lbl_dir.exists():
-                continue
-            for fpath in sorted(lbl_dir.rglob("*.jpg")):
-                self.samples.append((str(fpath), lbl_idx))
+        cw = class_weights.to(device) if class_weights is not None else None
+        self.criterion = HOILoss(class_weights=cw, label_smoothing=0.05).to(device)
+        head_params = model.head.parameters() if hasattr(model, "head") else model.parameters()
+        self.optimizer = torch.optim.AdamW(head_params, lr=lr, weight_decay=weight_decay)
 
-        print(f"[Dataset] {len(self.samples)} frames  "
-              f"({', '.join(f'{HOI_CLASSES[i]}:{sum(1 for _,l in self.samples if l==i)}' for i in range(NUM_HOI))})")
-
-    def __len__(self):
-        return len(self.samples)
-
-    def __getitem__(self, idx):
-        path, label = self.samples[idx]
-        frame = cv2.imread(path)
-        if frame is None:
-            frame = np.zeros((480, 640, 3), dtype=np.uint8)
-
-        H, W = frame.shape[:2]
-        results = self.yolo(frame, classes=[PERSON_CLS] + OBJECT_CLASSES,
-                            conf=self.conf, verbose=False, device=self.device)
-        r       = results[0]
-        persons, ball_bbox = _parse_yolo_static(r, H, W)
-
-        if not persons:
-            persons = [{"bbox": np.array([0, 0, W, H], dtype=np.float32),
-                        "kps":  np.zeros((17, 3), dtype=np.float32)}]
-        if ball_bbox is None:
-            ball_bbox = np.array([W//2-20, H//2-20, W//2+20, H//2+20], dtype=np.float32)
-
-        bcx    = (ball_bbox[0] + ball_bbox[2]) / 2
-        bcy    = (ball_bbox[1] + ball_bbox[3]) / 2
-        person = min(persons, key=lambda p: _box_dist(p["bbox"], bcx, bcy))
-        pbox   = person["bbox"]
-        kps    = person["kps"]
-
-        person_crop = _augment_crop(_crop_and_resize(frame, pbox, CROP_SIZE))
-        ball_crop   = _augment_crop(_crop_and_resize(frame, ball_bbox, CROP_SIZE))
-
-        kps_aug = kps.copy()
-        noise   = np.random.normal(0, 0.01, kps_aug[:, :2].shape).astype(np.float32)
-        kps_aug[:, :2] += noise * (kps_aug[:, 2:3] > 0.25)
-
-        pc = _to_tensor(person_crop)
-        bc = _to_tensor(ball_crop)
-        pf = torch.tensor(_encode_pose(kps_aug, W, H), dtype=torch.float32)
-
-        if label == HOI_IDX["throwing"]:
-            syn_vel = np.array([np.random.uniform(0.6, 1.0),
-                                np.random.uniform(0.2, 1.0)], dtype=np.float32)
-        elif label == HOI_IDX["catching"]:
-            syn_vel = np.array([np.random.uniform(0.4, 0.9),
-                                np.random.uniform(-1.0, -0.3)], dtype=np.float32)
-        elif label == HOI_IDX["holding"]:
-            syn_vel = np.array([np.random.uniform(0.0, 0.12),
-                                np.random.uniform(-0.15, 0.15)], dtype=np.float32)
+    def save(self, path: str):
+        if hasattr(self.model, "save_head"):
+            self.model.save_head(path)
         else:
-            syn_vel = np.array([np.random.uniform(0.0, 0.25),
-                                np.random.uniform(-0.25, 0.25)], dtype=np.float32)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            torch.save(self.model.state_dict(), path)
 
-        sf = torch.tensor(_encode_spatial(pbox, ball_bbox, W, H,
-                                          kps=kps_aug, vel_feat=syn_vel),
-                          dtype=torch.float32)
-        return pc, bc, pf, sf, torch.tensor(label, dtype=torch.long)
+    def load(self, path: str):
+        if hasattr(self.model, "load_head"):
+            self.model.load_head(path)
+        else:
+            self.model.load_state_dict(torch.load(path, map_location=self.device, weights_only=False))
+
+    @torch.no_grad()
+    def evaluate(self, val_loader) -> Tuple[float, float, float]:
+        self.model.eval()
+        total_loss = 0.0
+        all_preds, all_labels = [], []
+        for seq_x, labels in val_loader:
+            seq_x = seq_x.to(self.device)
+            labels = labels.to(self.device)
+            logits = self.model(seq_x)
+            loss = self.criterion(logits, labels)
+            total_loss += loss.item() * len(labels)
+            all_preds.append(logits.argmax(1).cpu().numpy())
+            all_labels.append(labels.cpu().numpy())
+
+        if not all_labels:
+            return 0.0, 0.0, 0.0
+        preds = np.concatenate(all_preds)
+        targets = np.concatenate(all_labels)
+        avg_loss = total_loss / max(len(targets), 1)
+        acc = float((preds == targets).mean())
+        f1 = _macro_f1(preds, targets)
+        return avg_loss, acc, f1
+
+    def train(
+        self,
+        train_loader,
+        val_loader=None,
+        epochs: int = 40,
+        save_path: Optional[str] = None,
+        patience: int = 12,
+    ):
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer, T_max=max(epochs, 1))
+        best_metric = -1.0
+        no_improve = 0
+        out_path = save_path or os.path.join(self.checkpoint_dir, "hoi_head.pt")
+
+        for epoch in range(epochs):
+            self.model.train()
+            total_loss = correct = total = 0
+            for seq_x, labels in train_loader:
+                seq_x = seq_x.to(self.device)
+                labels = labels.to(self.device)
+                self.optimizer.zero_grad()
+                logits = self.model(seq_x)
+                loss = self.criterion(logits, labels)
+                loss.backward()
+                nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+                self.optimizer.step()
+
+                total_loss += loss.item() * len(labels)
+                correct += int((logits.argmax(1) == labels).sum().item())
+                total += len(labels)
+
+            scheduler.step()
+            tr_loss = total_loss / max(total, 1)
+            tr_acc = correct / max(total, 1)
+            lr_now = self.optimizer.param_groups[0]["lr"]
+
+            if val_loader is not None and len(val_loader) > 0:
+                val_loss, val_acc, val_f1 = self.evaluate(val_loader)
+                print(
+                    f"Epoch {epoch+1:03d}/{epochs}  "
+                    f"train_loss={tr_loss:.4f} acc={tr_acc:.2%}  |  "
+                    f"val_loss={val_loss:.4f} acc={val_acc:.2%} macro_f1={val_f1:.3f}  "
+                    f"lr={lr_now:.2e}"
+                )
+                if val_f1 > best_metric:
+                    best_metric = val_f1
+                    no_improve = 0
+                    self.save(out_path)
+                else:
+                    no_improve += 1
+                    if no_improve >= patience:
+                        print(f"[Train] Early stopping at epoch {epoch+1} (best val macro_f1={best_metric:.3f}).")
+                        break
+            else:
+                print(
+                    f"Epoch {epoch+1:03d}/{epochs}  "
+                    f"train_loss={tr_loss:.4f} acc={tr_acc:.2%}  lr={lr_now:.2e}"
+                )
+                if (epoch + 1) % 5 == 0 or epoch == epochs - 1:
+                    self.save(out_path)
+
+        print(f"\n[Train] Done. Best checkpoint: {out_path} (best val macro_f1={best_metric:.3f})")
+        return self.model
 
 
 def train_hoi_head(
     data_root:  str   = "data",
     save_path:  str   = "checkpoints/hoi_head.pt",
-    epochs:     int   = 30,
-    batch_size: int   = 8,
+    epochs:     int   = 40,
+    batch_size: int   = 16,
     lr:         float = 1e-3,
     device:     str   = "cpu",
     yolo_path:  str   = "yolov8n-pose.pt",
 ):
-    import os
-    dataset = HOIDataset(data_root, yolo_path=yolo_path, device=device)
-    if len(dataset) == 0:
-        print("[Train] No data found. Run data_collector.py first.")
-        return
-
-    loader    = torch.utils.data.DataLoader(
-        dataset, batch_size=batch_size, shuffle=True,
-        num_workers=0, pin_memory=False,
+    train_ds = HOIDataset(
+        data_root=data_root, split="train", val_ratio=0.20,
+        seq_len=SEQ_LEN, windows_per_clip=6,
+        yolo_path=yolo_path, device=device,
     )
-    head      = HOIHead().to(device)
-    criterion = HOILoss().to(device)
-    optimizer = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=1e-3)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    val_ds = HOIDataset(
+        data_root=data_root, split="val", val_ratio=0.20,
+        seq_len=SEQ_LEN, windows_per_clip=3,
+        yolo_path=yolo_path, device=device,
+    )
+    if len(train_ds) == 0:
+        print("[Train] No data found. Run data_collector.py first.")
+        return None
 
-    os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
-    print(f"\n[Train] {epochs} epochs  device={device}  "
-          f"params={sum(p.numel() for p in head.parameters()):,}\n")
+    # Automatic inverse-frequency class weights from clip counts
+    counts = train_ds.class_counts()
+    inv = np.where(counts > 0, counts.sum() / (NUM_HOI * np.maximum(counts, 1.0)), 1.0)
+    class_weights = torch.tensor(inv, dtype=torch.float32)
 
-    for epoch in range(epochs):
-        head.train()
-        total_loss = correct = total = 0
-        for pc, bc, pf, sf, labels in loader:
-            pc, bc  = pc.to(device), bc.to(device)
-            pf, sf  = pf.to(device), sf.to(device)
-            labels  = labels.to(device)
-            optimizer.zero_grad()
-            logits = head(pc, bc, pf, sf)
-            loss   = criterion(logits, labels)
-            loss.backward()
-            nn.utils.clip_grad_norm_(head.parameters(), 1.0)
-            optimizer.step()
-            total_loss += loss.item() * len(labels)
-            correct    += (logits.argmax(1) == labels).sum().item()
-            total      += len(labels)
-        scheduler.step()
-        avg_loss = total_loss / max(total, 1)
-        acc      = correct   / max(total, 1)
-        print(f"Epoch {epoch+1:03d}/{epochs}  "
-              f"loss={avg_loss:.4f}  acc={acc:.2%}  "
-              f"lr={optimizer.param_groups[0]['lr']:.2e}")
-        if (epoch + 1) % 5 == 0 or epoch == epochs - 1:
-            torch.save(head.state_dict(), save_path)
-            print(f"  → saved {save_path}")
+    train_loader = torch.utils.data.DataLoader(
+        train_ds, batch_size=batch_size, shuffle=True, num_workers=0,
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=0,
+    )
 
-    print(f"\n[Train] Done. Final checkpoint: {save_path}")
-    return head
+    net = OnePassHOINet(yolo_pose_path=yolo_path, device=device).to(device)
+    model_summary(net.head)
+    print(f"[Train] {epochs} epochs  device={device}  class_weights={np.round(inv, 2).tolist()}\n")
 
+    trainer = HOITrainer(
+        net, lr=lr, weight_decay=1e-2, device=device,
+        checkpoint_dir=os.path.dirname(save_path) or "checkpoints",
+        class_weights=class_weights,
+    )
+    trainer.train(train_loader, val_loader=val_loader, epochs=epochs, save_path=save_path)
+    return net.head
 
-# ══════════════════════════════════════════════════════════════
-# Feature helpers
-# ══════════════════════════════════════════════════════════════
-
-def _crop_and_resize(frame, bbox, size=CROP_SIZE):
-    H, W = frame.shape[:2]
-    x1 = max(0, int(bbox[0])); y1 = max(0, int(bbox[1]))
-    x2 = min(W, int(bbox[2])); y2 = min(H, int(bbox[3]))
-    if x2 <= x1 or y2 <= y1:
-        crop = np.zeros((size, size, 3), dtype=np.uint8)
-    else:
-        crop = frame[y1:y2, x1:x2]
-    return cv2.cvtColor(cv2.resize(crop, (size, size)), cv2.COLOR_BGR2RGB)
-
-
-def _augment_crop(img_rgb):
-    img  = img_rgb.copy().astype(np.float32)
-    img *= np.random.uniform(0.7, 1.3)
-    mean = img.mean()
-    img  = (img - mean) * np.random.uniform(0.8, 1.2) + mean
-    if np.random.rand() < 0.5:
-        img = img[:, ::-1, :].copy()
-    return np.clip(img, 0, 255).astype(np.uint8)
-
-
-def _to_tensor(img_rgb, device="cpu"):
-    t = torch.from_numpy(img_rgb.astype(np.float32) / 255.0)
-    return t.permute(2, 0, 1).to(device)
-
-
-def _encode_pose(kps, W, H):
-    flat = kps.copy().astype(np.float32)
-    flat[:, 0] /= (W + 1e-6)
-    flat[:, 1] /= (H + 1e-6)
-    return flat.flatten()
-
-
-def _encode_spatial(pbox, bbox, W, H, kps=None, vel_feat=None):
-    def _norm(b):
-        cx = (b[0]+b[2]) / 2 / W
-        cy = (b[1]+b[3]) / 2 / H
-        w  = (b[2]-b[0])     / W
-        h  = (b[3]-b[1])     / H
-        return np.array([cx, cy, w, h], dtype=np.float32)
-
-    p = _norm(pbox); b = _norm(bbox)
-    person_to_obj   = p[:2] - b[:2]
-    wrist_to_obj    = np.zeros(2, dtype=np.float32)
-    elbow_ext       = np.zeros(1, dtype=np.float32)
-    wrist_above_sh  = np.zeros(1, dtype=np.float32)
-
-    if kps is not None:
-        best_c = -1.0
-        for idx in (9, 10):
-            wx, wy, wc = kps[idx]
-            if wc > best_c:
-                best_c       = wc
-                wrist_to_obj = np.array([
-                    wx / (W + 1e-6) - b[0],
-                    wy / (H + 1e-6) - b[1],
-                ], dtype=np.float32)
-        for sh_i, el_i, wr_i in [(5,7,9), (6,8,10)]:
-            sx,sy,sc = kps[sh_i]; ex,ey,ec = kps[el_i]; wx2,wy2,wc2 = kps[wr_i]
-            if sc > 0.25 and ec > 0.25 and wc2 > 0.25:
-                ba  = np.array([sx-ex, sy-ey])
-                bc_ = np.array([wx2-ex, wy2-ey])
-                cos = np.dot(ba, bc_) / (np.linalg.norm(ba)*np.linalg.norm(bc_)+1e-8)
-                ang = math.degrees(math.acos(float(np.clip(cos, -1, 1))))
-                elbow_ext[0] = max(elbow_ext[0], max(0.0, (ang-90)/90))
-        for wk, sk in [(9,5),(10,6)]:
-            wx3,wy3,wc3 = kps[wk]; ssx,ssy,ssc = kps[sk]
-            if wc3 > 0.25 and ssc > 0.25:
-                wrist_above_sh[0] = max(wrist_above_sh[0],
-                                        max(0.0, min(1.0, (ssy-wy3)/80)))
-    obj_above_shoulder = np.zeros(1, dtype=np.float32)
-    if kps is not None:
-        bcy = (bbox[1] + bbox[3]) / 2 
-        for sh_idx in (5, 6):
-            sx, sy, sc = kps[sh_idx]
-            if sc > 0.25:
-                ph = (pbox[3] - pbox[1])
-                obj_above_shoulder[0] = max(obj_above_shoulder[0],
-                                            max(0.0, min(1.0, (sy - bcy) / (ph + 1e-6))))
-
-    velocity = vel_feat.astype(np.float32)
-
-    obj_w      = (bbox[2] - bbox[0]) / (W + 1e-6)
-    obj_h      = (bbox[3] - bbox[1]) / (H + 1e-6)
-    obj_aspect = np.array([obj_w / (obj_h + 1e-6), min(obj_w, obj_h)],
-                          dtype=np.float32)
-
-    wrist_in_obj = np.zeros(2, dtype=np.float32)
-    if kps is not None:
-        for fi, idx in enumerate((9, 10)):
-            wx, wy, wc = kps[idx]
-            if wc > 0.1:
-                wrist_in_obj[fi] = 1.0 if (bbox[0] < wx < bbox[2]
-                                            and bbox[1] < wy < bbox[3]) else 0.0
-
-    return np.concatenate([p, b, person_to_obj, wrist_to_obj,
-                           elbow_ext, wrist_above_sh, velocity,
-                           obj_aspect, wrist_in_obj, obj_above_shoulder])
-
-
-def _box_dist(bbox, cx, cy):
-    return math.hypot((bbox[0]+bbox[2])/2 - cx, (bbox[1]+bbox[3])/2 - cy)
-
-
-def _parse_yolo_static(r, H=None, W=None):
-    persons  = []
-    objects  = []
-    kp_data  = r.keypoints.data if r.keypoints is not None else None
-    kp_cursor = 0
-    for box in r.boxes:
-        cls  = int(box.cls[0])
-        conf = float(box.conf[0])
-        bbox = np.array(box.xyxy[0].tolist(), dtype=np.float32)
-        if cls == PERSON_CLS:
-            kps = (kp_data[kp_cursor].cpu().numpy()
-                   if kp_data is not None and kp_cursor < len(kp_data)
-                   else np.zeros((17, 3), dtype=np.float32))
-            kp_cursor += 1
-            if conf >= PERSON_CONF:
-                persons.append({"bbox": bbox, "kps": kps})
-        elif cls in OBJECT_CLASSES and conf >= OBJECT_CONF:
-            objects.append({"bbox": bbox, "conf": conf, "cls": cls})
-
-    best_obj = None
-    if objects and persons:
-        kps    = persons[0]["kps"]
-        wrists = [(float(kps[i][0]), float(kps[i][1]))
-                  for i in (9, 10) if kps[i][2] > 0.2]
-        if wrists:
-            def wrist_dist(obj):
-                ocx = (obj["bbox"][0] + obj["bbox"][2]) / 2
-                ocy = (obj["bbox"][1] + obj["bbox"][3]) / 2
-                return min(math.hypot(ocx-wx, ocy-wy) for wx, wy in wrists)
-            best_obj = min(objects, key=wrist_dist)["bbox"]
-        else:
-            best_obj = max(objects, key=lambda o: o["conf"])["bbox"]
-    elif objects:
-        best_obj = max(objects, key=lambda o: o["conf"])["bbox"]
-    return persons, best_obj
-
-def _geometry_hoi_scores(pbox, ball_bbox, kps, vel_feat, W, H, throw_state = None) -> dict:
-    """
-    Rule-based HOI scores from pure geometry + velocity.
-    Used to bias the neural net output toward correct classifications.
-    """
-    scores = {c: 0.0 for c in HOI_CLASSES}
-
-    px1, py1, px2, py2 = pbox
-    person_h = py2 - py1
-    person_w = px2 - px1
-
-    bcx = (ball_bbox[0] + ball_bbox[2]) / 2
-    bcy = (ball_bbox[1] + ball_bbox[3]) / 2
-
-    # Find best wrist
-    best_wrist = None
-    best_wc    = -1.0
-    for idx in (9, 10):
-        wx, wy, wc = float(kps[idx][0]), float(kps[idx][1]), float(kps[idx][2])
-        if wc > best_wc:
-            best_wc    = wc
-            best_wrist = (wx, wy)
-
-    vel_speed     = float(vel_feat[0]) if vel_feat is not None else 0.0
-    vel_direction = float(vel_feat[1]) if vel_feat is not None else 0.0
-
-    if best_wrist is None or best_wc < 0.15:
-        scores["no_interaction"] = 1.0
-        return scores
-
-    wx, wy = best_wrist
-    wrist_to_obj_dist = math.hypot(wx - bcx, wy - bcy)
-    proximity_thresh  = person_w * 0.70
-
-    obj_near_wrist = wrist_to_obj_dist < proximity_thresh
-
-    if not obj_near_wrist:
-        if vel_speed > 0.45:
-            # Object far from wrist + fast movement = thrown object in flight
-            scores["throwing"]       = 0.55
-            scores["catching"]       = 0.25
-            scores["no_interaction"] = 0.20
-        else:
-            # Object far, wrist slow = definitely no interaction
-            scores["no_interaction"] = 0.90
-            scores["holding"]        = 0.10
-        return scores
-
-    # Object is near wrist
-    # Object is near wrist
-    if vel_speed < 0.15:
-        # Slow/still wrist with object nearby = holding
-        scores["holding"]        = 0.85
-        scores["no_interaction"] = 0.10
-        scores["throwing"]       = 0.03
-        scores["catching"]       = 0.02
-
-    elif vel_speed > 0.40 and vel_direction > 0.45:
-        # Must be BOTH fast AND strongly upward to be throwing
-        # Prevents angled holding from triggering throw
-        throwing_score = .75 if throw_state != "throwing" else .65
-        scores["throwing"]       = throwing_score
-        scores["holding"]        = 0.20
-        scores["catching"]       = 0.10
-        scores["no_interaction"] = 0.05
-
-    elif vel_speed > 0.35 and vel_direction < -0.40:
-        # Fast downward = catching
-        scores["catching"]       = 0.60
-        scores["holding"]        = 0.25
-        scores["throwing"]       = 0.10
-        scores["no_interaction"] = 0.05
-
-    else:
-        # Moving but not clearly throw/catch direction — default to holding
-        # This fixes the "holding at angle = throwing" problem
-        scores["holding"]        = 0.65
-        scores["throwing"]       = 0.15
-        scores["catching"]       = 0.12
-        scores["no_interaction"] = 0.08
-
-    return scores
 
 # ══════════════════════════════════════════════════════════════
 # Visualization
 # ══════════════════════════════════════════════════════════════
-
-def draw_results(frame: np.ndarray, result: HOIResult,
-                 fps: float = 0.0) -> np.ndarray:
-    out   = frame.copy()
-    cls   = result.hoi_class
+def draw_results(frame: np.ndarray, result: HOIResult, fps: float = 0.0) -> np.ndarray:
+    out = frame.copy()
+    cls = result.hoi_class
     color = COLORS.get(cls, (180, 180, 180))
-    H, W  = out.shape[:2]
+    H, W = out.shape[:2]
 
     if result.ball_bbox is not None:
-        x1,y1,x2,y2 = result.ball_bbox.astype(int)
+        x1, y1, x2, y2 = result.ball_bbox.astype(int)
         x1 = max(0, x1); y1 = max(0, y1)
         x2 = min(W, x2); y2 = min(H, y2)
         if x2 > x1 and y2 > y1:
-            cv2.rectangle(out, (x1,y1), (x2,y2), COLORS["ball"], 2)
-            cv2.putText(out, "object", (x1, max(y1-6,12)),
+            cv2.rectangle(out, (x1, y1), (x2, y2), COLORS["ball"], 2)
+            cv2.putText(out, "object", (x1, max(y1 - 6, 12)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, COLORS["ball"], 2, cv2.LINE_AA)
 
     if result.person_bbox is not None:
-        x1,y1,x2,y2 = result.person_bbox.astype(int)
+        x1, y1, x2, y2 = result.person_bbox.astype(int)
         x1 = max(0, x1); y1 = max(0, y1)
         x2 = min(W, x2); y2 = min(H, y2)
         if x2 > x1 and y2 > y1:
-            cv2.rectangle(out, (x1,y1), (x2,y2), color, 2)
-            bg_y = max(y1-24, 0)
-            cv2.rectangle(out, (x1,bg_y), (x2,bg_y+22), color, -1)
-            cv2.putText(out, f"person  [{cls}]", (x1+4,bg_y+15),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255,255,255), 1, cv2.LINE_AA)
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+            bg_y = max(y1 - 24, 0)
+            cv2.rectangle(out, (x1, bg_y), (x2, bg_y + 22), color, -1)
+            cv2.putText(out, f"person  [{cls}]", (x1 + 4, bg_y + 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (255, 255, 255), 1, cv2.LINE_AA)
 
     if result.keypoints is not None:
         kps = result.keypoints
         for i, j in SKELETON_EDGES:
-            xi,yi,ci = kps[i]; xj,yj,cj = kps[j]
+            xi, yi, ci = kps[i]; xj, yj, cj = kps[j]
             if ci > 0.25 and cj > 0.25:
-                cv2.line(out, (int(xi),int(yi)), (int(xj),int(yj)),
+                cv2.line(out, (int(xi), int(yi)), (int(xj), int(yj)),
                          COLORS["skeleton"], 1, cv2.LINE_AA)
-        for k in range(17):
-            x,y,c = kps[k]
+        for k in range(NUM_KP):
+            x, y, c = kps[k]
             if c > 0.25:
-                kc = COLORS["wrist"] if k in (9,10) else (80,220,80)
-                cv2.circle(out, (int(x),int(y)), 4, kc, -1)
+                kc = COLORS["wrist"] if k in (9, 10) else (80, 220, 80)
+                cv2.circle(out, (int(x), int(y)), 4, kc, -1)
 
     ov = out.copy()
-    cv2.rectangle(ov, (0,0), (W,58), (15,15,15), -1)
+    cv2.rectangle(ov, (0, 0), (W, 58), (15, 15, 15), -1)
     cv2.addWeighted(ov, 0.72, out, 0.28, 0, out)
-    cv2.putText(out, cls.replace("_"," ").upper(),
-                (10,34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2, cv2.LINE_AA)
+    cv2.putText(out, cls.replace("_", " ").upper(),
+                (10, 34), cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 2, cv2.LINE_AA)
     cv2.putText(out, f"conf {result.confidence:.0%}  |  FPS {fps:.1f}",
-                (10,52), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (190,190,190), 1, cv2.LINE_AA)
+                (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (190, 190, 190), 1, cv2.LINE_AA)
 
     bx = W - 170
-    for i, (c,v) in enumerate(sorted(result.scores.items(), key=lambda t: -t[1])):
-        by0 = 8 + i*22
-        cv2.rectangle(out, (bx,by0), (bx+int(v*148),by0+14),
-                      COLORS.get(c,(120,120,120)), -1)
-        cv2.putText(out, f"{c:<16} {v:.2f}", (bx-2,by0+11),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.33, (220,220,220), 1)
+    for i, (c, v) in enumerate(sorted(result.scores.items(), key=lambda t: -t[1])):
+        by0 = 8 + i * 22
+        cv2.rectangle(out, (bx, by0), (bx + int(v * 148), by0 + 14),
+                      COLORS.get(c, (120, 120, 120)), -1)
+        cv2.putText(out, f"{c:<16} {v:.2f}", (bx - 2, by0 + 11),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.33, (220, 220, 220), 1)
     return out
