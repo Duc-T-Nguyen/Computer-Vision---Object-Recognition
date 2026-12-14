@@ -142,8 +142,6 @@ python3 hoi_pipeline.py --checkpoint checkpoints/hoi_head.pt
 
    Or target a specific folder:
 
-   ```bash
-   python3 test_hoi.py --folder testing_frames/frame_folder_vid_1 --checkpoint checkpoints/hoi_head.pt
-   ```
-
-   - Press **`SPACE`** to pause/resume and **`Q`** to quit.
+- `test_hoi.py` uses `HOIDetector` from `hoi_model.py`.
+- `data_collector.py` writes metadata to `data/metadata.json`.
+- `frames_capture.py` stores captured frames under `testing_frames/frame_folder_vid_<N>/`.
