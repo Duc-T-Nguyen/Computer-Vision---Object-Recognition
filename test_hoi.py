@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from hoi_model import (
-    HOIDetector, draw_results, train_hoi_head,
+    HOIDetector, LatestFrameCamera, draw_results, train_hoi_head,
     HOI_CLASSES, HOIDataset,
 )
 
@@ -57,14 +57,10 @@ class FPS:
 # ─────────────────────────────────────────────────────────────
 def run_live(detector, save_path=None):
     """
-    Mirrors frames_capture.py exactly:
-      Camera 0, 650×480, Q to quit.
+    Live webcam inference using a background latest-frame grabber thread
+    (eliminates OpenCV frame-buffer lag). Press Q to quit.
     """
-    cap = cv2.VideoCapture(0)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  650)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    if not cap.isOpened():
-        raise RuntimeError("Cannot open camera 0. Try changing the device index.")
+    cam = LatestFrameCamera(camera_idx=0, width=650, height=480, fps=30)
 
     writer = None
     if save_path:
@@ -74,33 +70,37 @@ def run_live(detector, save_path=None):
 
     fps    = FPS()
     events = []
-    print("[Live] Running — press Q to quit")
+    print("[Live] Running (latest-frame thread + parallel YOLO @ 320) — press Q to quit")
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        while True:
+            ret, frame = cam.read()
+            if not ret or frame is None:
+                time.sleep(0.005)
+                continue
 
-        result    = detector.predict(frame, debug=getattr(args,'debug',False))
-        fps.tick()
-        annotated = draw_results(frame, result, fps.fps)
+            result    = detector.predict(frame, debug=getattr(args,'debug',False))
+            fps.tick()
+            annotated = draw_results(frame, result, fps.fps)
 
-        cv2.putText(annotated, "Press Q to quit.",
-                    (10, annotated.shape[0]-10),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,0), 1, cv2.LINE_AA)
-        cv2.imshow("HOI Live", annotated)
-        if writer: writer.write(annotated)
+            cv2.putText(annotated, "Press Q to quit.",
+                        (10, annotated.shape[0]-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0,0,0), 1, cv2.LINE_AA)
+            cv2.imshow("HOI Live", annotated)
+            if writer: writer.write(annotated)
 
-        if result.hoi_class != "no_interaction":
-            events.append(result.hoi_class)
+            if result.hoi_class != "no_interaction":
+                events.append(result.hoi_class)
 
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-
-    cap.release()
-    if writer: writer.release()
-    cv2.destroyAllWindows()
-    _print_summary(events)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+    finally:
+        cam.release()
+        if writer: writer.release()
+        cv2.destroyAllWindows()
+        if hasattr(detector, "net"):
+            detector.net.close()
+        _print_summary(events)
 
 
 # ─────────────────────────────────────────────────────────────

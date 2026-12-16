@@ -24,7 +24,9 @@ import hashlib
 import math
 import os
 import random
+import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -68,6 +70,7 @@ BALL_CLS = 32
 
 PERSON_CONF = 0.40
 OBJECT_CONF = 0.18
+YOLO_IMGSZ  = 320  # Faster inference (~2.2x fewer FLOPs than 480)
 MIN_OBJ_PERSON_AREA_RATIO = 0.008
 MAX_OBJ_PERSON_AREA_RATIO = 0.55
 WRIST_SEARCH_RATIO = 0.90
@@ -573,11 +576,55 @@ class HOIHead(nn.Module):
 # ══════════════════════════════════════════════════════════════
 # Unified 1-Pass HOI Network (synced with hoi_pipeline.py & test_hoi.py)
 # ══════════════════════════════════════════════════════════════
+class LatestFrameCamera:
+    """
+    Background camera reader that continuously drains OpenCV's capture buffer
+    and keeps only the most recent frame, eliminating multi-frame queue lag.
+    """
+    def __init__(self, camera_idx: int = 0, width: int = 640, height: int = 480, fps: int = 30):
+        self.cap = cv2.VideoCapture(camera_idx)
+        if not self.cap.isOpened():
+            raise RuntimeError(f"Cannot open camera {camera_idx}. Try changing the device index.")
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_FPS, fps)
+
+        self._lock = threading.Lock()
+        self._frame: Optional[np.ndarray] = None
+        self._ok: bool = False
+        self._stopped: bool = False
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+    def _reader_loop(self):
+        while not self._stopped:
+            ok, frame = self.cap.read()
+            with self._lock:
+                self._ok = ok
+                if ok and frame is not None:
+                    self._frame = frame
+            if not ok:
+                break
+
+    def read(self) -> Tuple[bool, Optional[np.ndarray]]:
+        with self._lock:
+            if not self._ok or self._frame is None:
+                return False, None
+            return True, self._frame.copy()
+
+    def release(self):
+        self._stopped = True
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self.cap.release()
+
+
 class OnePassHOINet(nn.Module):
     """
     Unified 1-pass inference & training module:
-      - Frozen pretrained YOLO pose + object perception (lazy-loaded on first
-        image predict so pure feature-sequence training stays fast & lightweight).
+      - Frozen pretrained YOLO pose + object perception run IN PARALLEL at
+        `imgsz=320` via a 2-worker ThreadPoolExecutor.
       - Rolling T-frame invariant feature buffer.
       - Lightweight Temporal 1D-TCN `HOIHead` (no hardcoded geometry/state-machine
         overrides).
@@ -586,6 +633,7 @@ class OnePassHOINet(nn.Module):
         self,
         yolo_pose_path: str = "yolov8n-pose.pt",
         yolo_det_path:  str = "yolov8n.pt",
+        imgsz:          int = YOLO_IMGSZ,
         seq_len:        int = SEQ_LEN,
         d_model:        int = D_MODEL,
         smooth_alpha:   float = 0.50,
@@ -594,6 +642,7 @@ class OnePassHOINet(nn.Module):
         super().__init__()
         self.yolo_pose_path = yolo_pose_path
         self.yolo_det_path = yolo_det_path
+        self.imgsz = imgsz
         self.seq_len = seq_len
         self.device_str = device or (
             "mps" if torch.backends.mps.is_available() else
@@ -605,22 +654,32 @@ class OnePassHOINet(nn.Module):
 
         self._yolo_pose = None
         self._yolo_det = None
+        self._pool = ThreadPoolExecutor(max_workers=2)
         self._feat_buf: deque = deque(maxlen=seq_len)
         self._prev_state: Optional[dict] = None
         self._fidx = 0
+
+    def close(self):
+        self._pool.shutdown(wait=False)
 
     def _ensure_perception(self):
         if self._yolo_pose is not None and self._yolo_det is not None:
             return
         from ultralytics import YOLO
-        print(f"[HOI] Loading frozen perception: {self.yolo_pose_path} + {self.yolo_det_path}")
+        print(f"[HOI] Loading frozen perception: {self.yolo_pose_path} + {self.yolo_det_path} (imgsz={self.imgsz}, parallel)")
         self._yolo_pose = YOLO(self.yolo_pose_path)
         self._yolo_det = YOLO(self.yolo_det_path)
         dummy = np.zeros((480, 640, 3), dtype=np.uint8)
-        self._yolo_pose(dummy, classes=[PERSON_CLS], conf=PERSON_CONF,
-                        imgsz=480, verbose=False, device=self.device_str)
-        self._yolo_det(dummy, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
-                       imgsz=480, verbose=False, device=self.device_str)
+        f_pose = self._pool.submit(
+            self._yolo_pose, dummy, classes=[PERSON_CLS], conf=PERSON_CONF,
+            imgsz=self.imgsz, verbose=False, device=self.device_str,
+        )
+        f_det = self._pool.submit(
+            self._yolo_det, dummy, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
+            imgsz=self.imgsz, verbose=False, device=self.device_str,
+        )
+        f_pose.result()
+        f_det.result()
         print("[HOI] Perception warmed up.")
 
     def reset_temporal_state(self):
@@ -634,20 +693,24 @@ class OnePassHOINet(nn.Module):
 
     @torch.no_grad()
     def predict(self, frame_bgr: np.ndarray, debug: bool = False) -> HOIResult:
-        """Single-call frame-to-HOI prediction using the rolling temporal window."""
+        """Single-call frame-to-HOI prediction running pose & det in parallel."""
         self._ensure_perception()
         self.head.eval()
         self._fidx += 1
         H, W = frame_bgr.shape[:2]
 
-        pose_results = self._yolo_pose(
+        f_pose = self._pool.submit(
+            self._yolo_pose,
             frame_bgr, classes=[PERSON_CLS], conf=PERSON_CONF,
-            imgsz=480, verbose=False, device=self.device_str,
+            imgsz=self.imgsz, verbose=False, device=self.device_str,
         )
-        det_results = self._yolo_det(
+        f_det = self._pool.submit(
+            self._yolo_det,
             frame_bgr, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
-            imgsz=480, verbose=False, device=self.device_str,
+            imgsz=self.imgsz, verbose=False, device=self.device_str,
         )
+        pose_results = f_pose.result()
+        det_results = f_det.result()
 
         if debug and self._fidx % 10 == 0:
             r0 = det_results[0]
@@ -883,11 +946,11 @@ def _extract_or_load_clips(
             W_ref, H_ref = W, H
             pose_r = yolo_pose(
                 frame, classes=[PERSON_CLS], conf=PERSON_CONF,
-                imgsz=480, verbose=False, device=device,
+                imgsz=YOLO_IMGSZ, verbose=False, device=device,
             )[0]
             det_r = yolo_det(
                 frame, classes=OBJECT_CLASSES, conf=OBJECT_CONF,
-                imgsz=480, verbose=False, device=device,
+                imgsz=YOLO_IMGSZ, verbose=False, device=device,
             )[0]
             persons, obj_bbox = parse_yolo_pair(pose_r, det_r, H, W)
             if persons:

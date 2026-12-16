@@ -28,6 +28,7 @@ import cv2
 import torch
 
 from hoi_model import (
+    LatestFrameCamera,
     OnePassHOINet,
     draw_results,
     model_summary,
@@ -79,12 +80,7 @@ def run_live(args):
     model.eval()
     model._ensure_perception()
 
-    cap = cv2.VideoCapture(args.camera)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open camera {args.camera}")
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
-    cap.set(cv2.CAP_PROP_FPS, 30)
+    cam = LatestFrameCamera(camera_idx=args.camera, width=W, height=H, fps=30)
 
     writer = None
     if args.save:
@@ -96,13 +92,13 @@ def run_live(args):
     events = []
     fidx = 0
 
-    print("[Pipeline] Running — q: quit | s: screenshot | r: reset temporal buffer")
+    print("[Pipeline] Running (latest-frame thread + parallel YOLO @ 320) — q: quit | s: screenshot | r: reset")
 
     try:
         while True:
-            ok, frame = cap.read()
+            ok, frame = cam.read()
             if not ok or frame is None:
-                time.sleep(0.02)
+                time.sleep(0.005)
                 continue
             fidx += 1
 
@@ -136,7 +132,8 @@ def run_live(args):
                 print(f"[Pipeline] Screenshot → {fn}")
 
     finally:
-        cap.release()
+        cam.release()
+        model.close()
         if writer:
             writer.release()
         cv2.destroyAllWindows()
